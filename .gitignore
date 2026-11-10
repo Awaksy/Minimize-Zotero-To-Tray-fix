@@ -1,0 +1,17 @@
+# Build output
+*.xpi
+temp_addon.zip
+addon/bin/*.exe
+
+# Local backups and internal notes
+backup/
+方案与进度.md
+.claude/
+scripts/install-live.ps1
+scripts/install-live.py
+
+# Old implementation kept only locally
+legacy/
+
+# Old screenshots
+docs/tray-menu.png

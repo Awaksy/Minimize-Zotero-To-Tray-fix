@@ -1,0 +1,144 @@
+# Minimize Zotero To Tray 2.0.1
+
+把 Zotero 关到系统托盘，需要时用托盘图标或全局热键叫回来；**右键托盘可以直接重启或彻底退出 Zotero**。
+
+Minimize Zotero To Tray 的 2.0.1 修复分支，针对 Zotero 10 / Windows 11 重写了托盘助手，并修复了关闭到托盘、重启和退出相关的问题。
+
+## 界面
+
+托盘右键菜单：
+
+![托盘菜单](docs/tray-menu-2.0.1.png)
+
+「退出 Zotero」位于「关于」下面，是菜单最后一项；中间有分隔线，与「重启 Zotero」分开。
+
+偏好页：
+
+![偏好页](docs/preferences.png)
+
+## 功能
+
+- **关闭到托盘**：点 X、Alt+F4 或从任务栏关闭主窗口，只是把窗口藏到托盘，Zotero 继续在后台运行。
+- **托盘菜单**
+  - 显示 / 隐藏 Zotero
+  - **重启 Zotero**（会等进程完全退出后，用原命令行重新启动）
+  - 立即同步
+  - 按标识符添加条目…
+  - 设置…
+  - 开机自动启动 Zotero
+  - 打开数据文件夹 / 打开日志文件夹
+  - 关于
+  - **退出 Zotero**（菜单最底部）
+- **全局热键**：默认 `Ctrl+Alt+Z`，可在偏好页里录制任意组合键。
+- **启动自动隐藏**：适合开机自启，Zotero 启动后直接待在托盘。
+- **关闭行为可选**：最小化到托盘 / 直接退出 / 每次询问；按住 Shift 点关闭 = 直接退出。
+- **安全兜底**：托盘助手没有连上时，插件不会拦截关闭，也不会自动隐藏，避免出现“窗口没了、托盘也叫不出来”的锁死。
+- **不会重复图标**：单实例互斥量 + 父进程看门狗；Zotero 退出或崩溃，助手立即退出。
+
+## 与原版的区别
+
+| 原版问题 | 2.0 的处理 |
+|---|---|
+| AutoHotkey 编译的 exe 每次启动都解压到 `%TEMP%`，Defender 反复报毒（#1/#2） | 改用 C# WinForms 助手，固定安装到 `%LOCALAPPDATA%\ZoteroTray\bin\ZoteroTrayHelper-<版本>.exe`，同版本只解压一次 |
+| 托盘菜单只有 Show/Hide，不能退出（#3/#4） | 增加“重启 Zotero”“退出 Zotero” |
+| 固定端口 23120，和 Zotero Connector / 其他软件冲突（#5） | 改用 `127.0.0.1` 随机端口 + 每次启动随机 token，端口写在 `%LOCALAPPDATA%\ZoteroTray\ipc\<PID>.json` |
+| 托盘图标重复 / 幽灵图标（#7） | 按 Zotero PID 建互斥量；插件重载会重连现有助手；助手监听父进程，父进程退出就自杀 |
+| 每次重启生成新的 `tray_helper.exe`（#9） | 稳定路径，同版本复用；更新版本才换文件名 |
+| Zotero 8/10 上无法加载 / 找不到 helper | 重写了解压与 IPC；已在 Zotero 10.0.8 实测 |
+| 插件用 js-ctypes 操作窗口，Win11 上可能崩 | Zotero 进程里不再用 ctypes；Win32 操作全部在 C# 助手里 |
+
+## 安装
+
+1. 下载/构建 `minimize-zotero-to-tray-2.0.1.xpi`。
+2. Zotero → 工具 → 插件 → 齿轮 → 从文件安装。
+3. 选择 XPI，安装后重启 Zotero。
+4. 右键托盘图标，应能看到“重启 Zotero / 退出 Zotero”。
+
+> 2.0 使用与旧版相同的插件 ID，会直接升级 1.1.5；不需要先卸载。
+> `manifest.json` 里的 `update_url` 指向 `https://updates.invalid/...`，这样 Zotero 能正常注册侧载插件，但不会自动更新回旧版 1.1.5。
+
+## 使用
+
+- **左键单击托盘图标**：显示 / 隐藏 Zotero（可在偏好页改成“总是显示”）。
+- **右键托盘图标**：显示/隐藏、重启、退出、同步、按标识符添加、设置、开机启动、打开目录。
+- **全局热键**：默认 `Ctrl+Alt+Z`。
+- **关闭窗口**：默认收进托盘；Shift+关闭 = 退出；也可在偏好页改成直接退出或每次询问。
+- **彻底退出**：右键托盘 → 退出 Zotero，或 Ctrl+Q。
+
+## 偏好页
+
+Zotero → 编辑 → 设置 → 托盘（插件注册的页面）：
+
+- 关闭主窗口时的行为
+- 启动时自动隐藏到托盘
+- 开机自动启动 Zotero
+- 全局热键录制 / 清除 / 恢复默认
+- 托盘菜单项开关（立即同步、按标识符添加、打开数据文件夹）
+- 诊断：助手连接状态、PID、版本；重启托盘助手、打开日志/数据文件夹
+
+## 构建
+
+需要 Windows + .NET Framework 4.x（系统自带 `csc.exe` 即可，不需要安装 SDK）。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+脚本会：
+
+1. 用 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 编译 `helper/ZoteroTrayHelper.cs`；
+2. 把 `addon/` 打包成 `minimize-zotero-to-tray-2.0.1.xpi`。
+
+## 架构
+
+```
+Zotero 插件 bootstrap.js
+  ├─ 偏好页、关闭拦截、退出/重启协调
+  ├─ 读取助手写出的 IPC JSON（随机端口 + token）
+  └─ 通过回环 TCP 收发命令
+        │
+C# 托盘助手 ZoteroTrayHelper.exe
+  ├─ NotifyIcon / 右键菜单 / RegisterHotKey
+  ├─ EnumWindows + ShowWindow + SetForegroundWindow
+  ├─ 监视 Zotero 进程退出
+  └─ 重启时按启动时捕获的原始命令行重新拉起 Zotero
+```
+
+助手在启动时用 WMI 读取 Zotero 的完整命令行（含 `-profile`、`-datadir` 等），重启时原样复用；因此自定义 profile / 数据目录也不会丢。
+
+2.0.1 从安装包 manifest 读取版本，并在复用助手前比对文件内容。手动替换 XPI 后，即使插件管理器的版本标签暂时没有刷新，也会使用安装包中的实际助手。
+
+## 日志与排查
+
+- 助手日志：`%LOCALAPPDATA%\ZoteroTray\logs\helper-<ZoteroPID>.log`
+- 重启记录：`%LOCALAPPDATA%\ZoteroTray\logs\restart.log`
+- 插件日志：Zotero 调试输出里搜索 `ZoteroInTray:`
+
+如果托盘图标或热键失效：
+
+1. 先试 Ctrl+Q 正常退出 Zotero；
+2. 重新打开 Zotero，插件会重启助手；
+3. 仍不行时看 `helper-*.log`，或在偏好页点“重启托盘助手”。
+
+## 文件
+
+```
+addon/
+  bootstrap.js        插件主逻辑
+  manifest.json       2.0.1，update_url 指向 updates.invalid
+  prefs.js            默认偏好
+  preferences.xhtml   偏好页
+  preferences.js      偏好页交互 / 热键录制
+  preferences.css
+  bin/zotero_128.ico
+helper/ZoteroTrayHelper.cs   C# 助手源码
+scripts/build.ps1
+```
+
+`addon/bin/ZoteroTrayHelper.exe` 和 `.xpi` 由构建脚本生成，不放进仓库。
+
+## License
+
+MIT License，见 [LICENSE](LICENSE)。本项目基于原项目的 MIT 代码重写，原始版权声明保留在 LICENSE 中。
+
+MIT，见 [LICENSE](LICENSE)。原项目版权归 B3000Kcn；本仓库是个人适配分支。

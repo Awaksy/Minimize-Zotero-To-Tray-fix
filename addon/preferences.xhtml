@@ -1,0 +1,59 @@
+<!-- Zotero preference pane fragment for Minimize Zotero To Tray 2.0 -->
+<vbox id="zotero-in-tray-pane"
+      xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+      xmlns:html="http://www.w3.org/1999/xhtml">
+
+    <groupbox id="group-behavior">
+        <html:h2 id="heading-behavior" class="zit-heading">托盘行为</html:h2>
+        <vbox>
+            <description id="close-hint">关闭 Zotero 主窗口时：</description>
+            <radiogroup id="close-action" orient="vertical">
+                <radio id="close-tray" value="tray" label="最小化到托盘"/>
+                <radio id="close-quit" value="quit" label="退出 Zotero"/>
+                <radio id="close-ask" value="ask" label="每次询问"/>
+            </radiogroup>
+            <description id="close-hint-2" class="muted">按住 Shift 再关闭窗口会直接退出 Zotero。</description>
+            <checkbox id="startup-autohide" label="启动时自动隐藏到托盘"/>
+            <checkbox id="startup-autostart" label="开机自动启动 Zotero"/>
+        </vbox>
+    </groupbox>
+
+    <groupbox id="group-hotkey">
+        <html:h2 id="heading-hotkey" class="zit-heading">全局热键</html:h2>
+        <vbox>
+            <hbox align="center">
+                <html:input id="hotkey-input" type="text" readonly="readonly"
+                            style="width: 240px; font-family: monospace;"/>
+                <button id="hotkey-clear" label="清除"/>
+                <button id="hotkey-reset" label="恢复默认"/>
+            </hbox>
+            <description id="hotkey-hint">点击输入框后按下新的组合键。至少需要一个修饰键（Ctrl / Alt / Shift / Win）。</description>
+            <description id="hotkey-status" class="muted"></description>
+        </vbox>
+    </groupbox>
+
+    <groupbox id="group-menu">
+        <html:h2 id="heading-menu" class="zit-heading">托盘菜单</html:h2>
+        <vbox>
+            <checkbox id="menu-sync" label="显示“立即同步”"/>
+            <checkbox id="menu-lookup" label="显示“按标识符添加条目”"/>
+            <checkbox id="menu-opendata" label="显示“打开数据文件夹”"/>
+        </vbox>
+    </groupbox>
+
+    <groupbox id="group-diagnostics">
+        <html:h2 id="heading-diagnostics" class="zit-heading">诊断</html:h2>
+        <vbox>
+            <description id="status-text">状态：正在检查…</description>
+            <hbox>
+                <button id="restart-helper" label="重启托盘助手"/>
+                <button id="open-logs" label="打开日志文件夹"/>
+                <button id="open-data" label="打开数据文件夹"/>
+            </hbox>
+            <description id="safe-hint" class="muted">
+                托盘助手未就绪时，插件不会拦截关闭按钮，也不会自动隐藏窗口。
+                如果托盘图标或热键失效，仍可在 Zotero 中使用 Ctrl+Q 正常退出。
+            </description>
+        </vbox>
+    </groupbox>
+</vbox>
