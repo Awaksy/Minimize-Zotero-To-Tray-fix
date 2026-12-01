@@ -21,6 +21,7 @@ var ZoteroInTray = {
 
 	PREF_BRANCH: "extensions.zotero-in-tray.",
 	DEFAULT_HOTKEY: "Ctrl+Alt+Z",
+	IPC_PROTOCOL: 2,
 
 	// Runtime state
 	helperPath: null,
@@ -47,6 +48,28 @@ var ZoteroInTray = {
 	prefPaneID: "zotero-in-tray-prefs",
 	lockedWindows: new Map(),
 	retryTimer: null,
+	_syncingAutostart: false,
+	_settingHotkeyFromUI: false,
+	lastHotkeyStatus: null,
+	_hotkeyWaiters: [],
+	_shownWaiters: [],
+	_shiftQuery: null,
+	_textDecoder: null,
+	_connSeq: 0,
+	allowAutoHide: false,
+
+	isZh: function () {
+		try {
+			return (Zotero.locale || "").toLowerCase().startsWith("zh");
+		}
+		catch (e) {
+			return false;
+		}
+	},
+
+	t: function (zh, en) {
+		return this.isZh() ? zh : en;
+	},
 
 	log: function (msg) {
 		try {
@@ -64,7 +87,7 @@ var ZoteroInTray = {
 	// Lifecycle
 	// ---------------------------------------------------------------------
 
-	init: async function ({ id, version, rootURI }) {
+	init: async function ({ id, version, rootURI }, reason) {
 		this.id = id;
 		this.version = version;
 		this.rootURI = rootURI;
@@ -79,6 +102,18 @@ var ZoteroInTray = {
 		this.initTime = Date.now();
 		this.lockedWindows = new Map();
 		this.prefObserverSymbols = [];
+
+		let appStartupReason = (typeof APP_STARTUP !== "undefined") ? APP_STARTUP : 1;
+		this.allowAutoHide = (reason === undefined || reason === appStartupReason);
+		try {
+			if (Services.startup && Services.startup.getStartupInfo) {
+				let startupInfo = Services.startup.getStartupInfo();
+				if (startupInfo && startupInfo.process && (Date.now() - startupInfo.process.getTime()) > 60000) {
+					this.allowAutoHide = false;
+				}
+			}
+		}
+		catch (e) {}
 
 		try {
 			this.pid = Services.appinfo.processID;
@@ -117,7 +152,10 @@ var ZoteroInTray = {
 			// available. This is the safety net for the old plugin's lockout bug.
 			this.notify(
 				"Minimize to Tray",
-				"托盘助手未能启动，窗口将保持正常显示。可在插件设置中查看日志。"
+				this.t(
+					"托盘助手未能启动，窗口将保持正常显示。可在插件设置中查看日志。",
+					"The tray helper failed to start. Windows will stay visible. Check logs in plugin settings."
+				)
 			);
 		}
 	},
@@ -146,19 +184,13 @@ var ZoteroInTray = {
 
 		// On a restart the helper must outlive this process: it watches the
 		// Zotero process exit and relaunches Zotero with the original command
-		// line (including -profile / -datadir). On a normal quit it can go.
+		// line (including -profile / -datadir). Otherwise ask it cleanly via IPC
+		// so it can remove its tray icon and IPC info file before exiting.
 		if (!this.isRestarting) {
 			this.sendRaw("SHUTDOWN_HELPER");
 		}
 		this.closeConnection();
-
-		if (this.helperProcess && !this.isRestarting) {
-			try {
-				this.helperProcess.kill();
-			}
-			catch (e) {}
-			this.helperProcess = null;
-		}
+		this.helperProcess = null;
 
 		if (Zotero.ZoteroInTray === this) {
 			delete Zotero.ZoteroInTray;
@@ -214,13 +246,7 @@ var ZoteroInTray = {
 
 	registerPreferences: function () {
 		try {
-			let label = "Minimize to Tray";
-			try {
-				if ((Zotero.locale || "").toLowerCase().startsWith("zh")) {
-					label = "托盘";
-				}
-			}
-			catch (e) {}
+			let label = this.t("托盘", "Minimize to Tray");
 			Zotero.PreferencePanes.register({
 				pluginID: this.id,
 				paneID: this.prefPaneID,
@@ -229,7 +255,7 @@ var ZoteroInTray = {
 				src: this.rootURI + "preferences.xhtml",
 				scripts: [this.rootURI + "preferences.js"],
 				stylesheets: [this.rootURI + "preferences.css"],
-				image: this.rootURI + "content/icons/favicon.png"
+				image: this.rootURI + "content/icons/tray-pane.svg"
 			}).catch((e) => {
 				this.log("Preferences pane registration failed: " + e);
 			});
@@ -244,6 +270,7 @@ var ZoteroInTray = {
 		let watched = [
 			"hotkey",
 			"startup.autostart",
+			"startup.autohide",
 			"tray.click",
 			"tray.showSync",
 			"tray.showLookup",
@@ -280,10 +307,17 @@ var ZoteroInTray = {
 		}
 		switch (key) {
 			case "hotkey":
-				this.send("SET_HOTKEY " + (value || ""));
+				if (!this._settingHotkeyFromUI) {
+					this.send("SET_HOTKEY_NOW " + (value || ""));
+				}
 				break;
 			case "startup.autostart":
-				this.send("SET_AUTOSTART " + (value ? "1" : "0"));
+				if (!this._syncingAutostart) {
+					this.send("SET_AUTOSTART " + (value ? "1" : "0"));
+				}
+				break;
+			case "startup.autohide":
+				this.send("SET_AUTOHIDE " + (value ? "1" : "0"));
 				break;
 			case "tray.click":
 				this.send("SET_CLICK " + (value || "toggle"));
@@ -363,6 +397,9 @@ var ZoteroInTray = {
 		try {
 			let self = this;
 			let originalClose = window.close;
+			let shiftDown = false;
+			let onKey = (event) => { shiftDown = event.shiftKey; };
+			let onBlur = () => { shiftDown = false; };
 			let closeHandler = function (event) {
 				if (self.isQuitting || self.isShuttingDown) {
 					return;
@@ -382,7 +419,7 @@ var ZoteroInTray = {
 				}
 				event.preventDefault();
 				event.stopPropagation();
-				self.handleCloseRequest(window, event);
+				self.handleCloseRequest(window, shiftDown || event.shiftKey);
 			};
 			let closeOverride = function () {
 				if (self.isQuitting || self.isShuttingDown) {
@@ -395,11 +432,14 @@ var ZoteroInTray = {
 					}
 					return originalClose.apply(window, arguments);
 				}
-				self.handleCloseRequest(window, null);
+				self.handleCloseRequest(window, shiftDown);
 			};
 			window.close = closeOverride;
 			window.addEventListener("close", closeHandler, false);
-			this.lockedWindows.set(window, { closeHandler, originalClose, closeOverride });
+			window.addEventListener("keydown", onKey, true);
+			window.addEventListener("keyup", onKey, true);
+			window.addEventListener("blur", onBlur, false);
+			this.lockedWindows.set(window, { closeHandler, originalClose, onKey, onBlur });
 			this.log("Intercepting close for main window");
 		}
 		catch (e) {
@@ -414,6 +454,9 @@ var ZoteroInTray = {
 		}
 		try {
 			window.removeEventListener("close", info.closeHandler, false);
+			window.removeEventListener("keydown", info.onKey, true);
+			window.removeEventListener("keyup", info.onKey, true);
+			window.removeEventListener("blur", info.onBlur, false);
 			window.close = info.originalClose;
 		}
 		catch (e) {}
@@ -435,19 +478,33 @@ var ZoteroInTray = {
 		this._lastStartupNotice = now;
 		this.notify(
 			"Minimize to Tray",
-			"托盘助手正在启动，请稍候再关闭窗口；如需退出请按 Ctrl+Q。"
+			this.t(
+				"托盘助手正在启动，请稍候再关闭窗口；如需退出请按 Ctrl+Q。",
+				"The tray helper is starting. Please wait before closing, or press Ctrl+Q to quit."
+			)
 		);
 	},
 
-	handleCloseRequest: function (window, event) {
+	handleCloseRequest: async function (window, shiftDown) {
 		let now = Date.now();
 		if (now - this.lastCloseHandledAt < 400) {
 			return;
 		}
 		this.lastCloseHandledAt = now;
 
-		if (event && event.shiftKey) {
+		if (!shiftDown && this.helperReady) {
+			shiftDown = await this.checkShift();
+		}
+		let locked = this.lockedWindows.get(window);
+		if (!locked || window.closed || this.isQuitting || this.isShuttingDown) {
+			return;
+		}
+		if (shiftDown) {
 			this.quitZotero(false);
+			return;
+		}
+		if (!this.helperReady) {
+			locked.originalClose.call(window);
 			return;
 		}
 
@@ -462,21 +519,28 @@ var ZoteroInTray = {
 				let flags = ps.BUTTON_TITLE_IS_STRING * ps.BUTTON_POS_0
 					+ ps.BUTTON_TITLE_IS_STRING * ps.BUTTON_POS_1
 					+ ps.BUTTON_TITLE_CANCEL * ps.BUTTON_POS_2;
+				let checkState = { value: false };
 				let index = ps.confirmEx(
 					window,
 					"Zotero",
-					"要最小化到托盘，还是退出 Zotero？",
+					this.t("要最小化到托盘，还是退出 Zotero？", "Minimize Zotero to the system tray, or quit Zotero?"),
 					flags,
-					"最小化到托盘",
-					"退出 Zotero",
+					this.t("最小化到托盘", "Minimize to tray"),
+					this.t("退出 Zotero", "Quit Zotero"),
 					null,
-					null,
-					{}
+					this.t("记住我的选择", "Remember my choice"),
+					checkState
 				);
 				if (index === 0) {
+					if (checkState.value) {
+						this.setPref("closeAction", "tray");
+					}
 					this.send("HIDE");
 				}
 				else if (index === 1) {
+					if (checkState.value) {
+						this.setPref("closeAction", "quit");
+					}
 					this.quitZotero(false);
 				}
 			}
@@ -487,6 +551,27 @@ var ZoteroInTray = {
 			return;
 		}
 		this.send("HIDE");
+	},
+
+	checkShift: function () {
+		if (this._shiftQuery) {
+			return Promise.resolve(false);
+		}
+		return new Promise((resolve) => {
+			let timer = setTimeout(() => {
+				// Keep this slot until the response or disconnect so a late reply
+				// cannot be mistaken for the next close request's key state.
+				resolve(false);
+			}, 150);
+			this._shiftQuery = (pressed) => {
+				clearTimeout(timer);
+				this._shiftQuery = null;
+				resolve(pressed);
+			};
+			if (!this.send("CHECK_SHIFT")) {
+				this._shiftQuery(false);
+			}
+		});
 	},
 
 	quitZotero: function (restart) {
@@ -608,6 +693,7 @@ var ZoteroInTray = {
 			try {
 				if (await Zotero.File.getBinaryContentsAsync(target.path) === bytes) {
 					this.helperPath = target.path;
+					this.cleanupOldHelpers(target);
 					return target;
 				}
 			}
@@ -619,17 +705,47 @@ var ZoteroInTray = {
 		this.log("Extracting helper to " + target.path);
 		let temp = target.clone();
 		temp.leafName = target.leafName + ".tmp";
-		if (temp.exists()) {
-			temp.remove(false);
+		temp.createUnique(Ci.nsIFile.NORMAL_FILE_TYPE, 0o755);
+		let backup = null;
+		try {
+			let output = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+			output.init(temp, 0x02 | 0x20, 0o755, 0);
+			try {
+				if (output.write(bytes, bytes.length) !== bytes.length) {
+					throw new Error("Incomplete helper extraction");
+				}
+			}
+			finally {
+				output.close();
+			}
+			if (target.exists()) {
+				try {
+					target.remove(false);
+				}
+				catch (e) {
+					let backupName = target.leafName + ".old";
+					backup = target.clone();
+					backup.leafName = backupName;
+					if (backup.exists()) {
+						backupName += "-" + Date.now();
+					}
+					backup = target.clone();
+					backup.moveTo(target.parent, backupName);
+				}
+			}
+			temp.moveTo(target.parent, target.leafName);
 		}
-		let output = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
-		output.init(temp, 0x02 | 0x08 | 0x20, 0o755, 0);
-		output.write(bytes, bytes.length);
-		output.close();
-		if (target.exists()) {
-			target.remove(false);
+		catch (e) {
+			if (backup && backup.path !== target.path && !target.exists()) {
+				try {
+					backup.moveTo(target.parent, target.leafName);
+				}
+				catch (restoreError) { this.log("Could not restore previous helper: " + restoreError); }
+			}
+			try { temp.remove(false); }
+			catch (cleanupError) {}
+			throw e;
 		}
-		temp.moveTo(target.parent, target.leafName);
 		this.helperPath = target.path;
 		this.cleanupOldHelpers(target);
 		return target;
@@ -643,7 +759,7 @@ var ZoteroInTray = {
 			while (entries.hasMoreElements()) {
 				let entry = entries.getNext().QueryInterface(Ci.nsIFile);
 				if (entry.leafName.startsWith("ZoteroTrayHelper-")
-					&& entry.leafName.endsWith(".exe")
+					&& /\.exe(?:\.old.*)?$/.test(entry.leafName)
 					&& entry.leafName !== current.leafName) {
 					stale.push(entry);
 				}
@@ -694,9 +810,13 @@ var ZoteroInTray = {
 		}
 	},
 
-	startHelper: async function (isRetry) {
-		if (this.isShuttingDown || this.helperStarting) {
+	startHelper: async function (isRetry, replacePid) {
+		if (this.isShuttingDown || this.helperStarting || this.helperReady) {
 			return;
+		}
+		if (this.retryTimer) {
+			clearTimeout(this.retryTimer);
+			this.retryTimer = null;
 		}
 		this.helperStarting = true;
 		try {
@@ -705,38 +825,52 @@ var ZoteroInTray = {
 				throw new Error("Helper executable is missing");
 			}
 
+			let staleHelperPid = replacePid || 0;
+
 			// First try an existing helper (plugin reload / re-enable).
 			let info = await this.readIpcInfo();
 			if (info) {
-				if (info.zoteroPid === this.pid && await this.connect(info)) {
+				if (info.zoteroPid === this.pid && info.helperPid !== replacePid && await this.connect(info)) {
+					this.allowAutoHide = false;
 					this.log("Reconnected to existing helper");
 					return;
 				}
-				// A helper from a previous Zotero process is an orphan; remove it
-				// so it cannot leave a second icon in the tray.
-				if (info.helperPid && info.zoteroPid !== this.pid) {
-					this.killProcess(info.helperPid);
-				}
-				else if (info.helperPid) {
-					this.killProcess(info.helperPid);
+				// A helper from a previous Zotero process (or an unresponsive one)
+				// is an orphan; ask the new helper to replace it cleanly without
+				// flashing a taskkill console window.
+				if (info.helperPid) {
+					staleHelperPid = info.helperPid;
 				}
 			}
 
-			this.launchHelper(helperFile);
+			let autoHide = !isRetry && this.allowAutoHide;
+			this.allowAutoHide = false;
+			this.launchHelper(helperFile, staleHelperPid, autoHide);
 
 			for (let i = 0; i < 40; i++) {
 				await this.wait(250);
 				if (this.isShuttingDown) {
 					return;
 				}
+				if (this.helperReady) {
+					return;
+				}
 				info = await this.readIpcInfo();
-				if (info && info.zoteroPid === this.pid) {
+				if (info && info.zoteroPid === this.pid && info.helperPid !== staleHelperPid) {
 					if (await this.connect(info)) {
 						return;
 					}
 				}
 			}
-			throw new Error("托盘助手没有在 10 秒内就绪");
+			// Check once more in case the replacement finished starting at the deadline.
+			info = await this.readIpcInfo();
+			if (info && info.zoteroPid === this.pid && info.helperPid !== staleHelperPid && await this.connect(info)) {
+				return;
+			}
+			throw new Error(this.t(
+				"托盘助手没有在 10 秒内就绪",
+				"The tray helper did not become ready within 10 seconds"
+			));
 		}
 		catch (e) {
 			this.lastError = e && e.message ? e.message : String(e);
@@ -775,7 +909,7 @@ var ZoteroInTray = {
 		}, 5000);
 	},
 
-	launchHelper: function (helperFile) {
+	launchHelper: function (helperFile, replacePid, autoHide) {
 		this.log("Launching helper: " + helperFile.path);
 		let process = Cc["@mozilla.org/process/util;1"].createInstance(Ci.nsIProcess);
 		process.init(helperFile);
@@ -804,7 +938,7 @@ var ZoteroInTray = {
 
 		let args = [
 			"--pid=" + this.pid,
-			"--autohide=" + (this.getPref("startup.autohide", false) ? "1" : "0"),
+			"--autohide=" + ((autoHide && this.getPref("startup.autohide", false)) ? "1" : "0"),
 			"--hotkey=" + (this.getPref("hotkey", this.DEFAULT_HOTKEY) || ""),
 			"--lang=" + lang,
 			"--zotero-exe=" + zoteroExe,
@@ -818,54 +952,40 @@ var ZoteroInTray = {
 			"--click=" + this.getPref("tray.click", "toggle"),
 			"--version=" + this.version
 		];
+		if (replacePid && Number.isInteger(Number(replacePid)) && Number(replacePid) > 0) {
+			args.push("--replace-pid=" + replacePid);
+		}
 
-		this.helperProcess = process;
+		let launchedProcess = process;
+		this.helperProcess = launchedProcess;
 		process.runAsync(args, args.length, (subject, topic, data) => {
 			this.log("Helper process exited (" + topic + ", " + data + ")");
+			if (this.helperProcess !== launchedProcess) {
+				return;
+			}
 			this.helperProcess = null;
-			if (!this.isShuttingDown && !this.isQuitting) {
-				this.helperReady = false;
+			if (!this.isShuttingDown && !this.isQuitting && !this.helperReady) {
 				this.closeConnection();
 				this.scheduleHelperRetry();
 			}
 		});
 	},
 
-	killProcess: function (pid) {
-		if (!pid) {
-			return;
-		}
-		try {
-			let taskkill = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-			taskkill.initWithPath("C:\\Windows\\System32\\taskkill.exe");
-			if (!taskkill.exists()) {
-				return;
-			}
-			let process = Cc["@mozilla.org/process/util;1"].createInstance(Ci.nsIProcess);
-			process.init(taskkill);
-			let args = ["/PID", String(pid), "/F"];
-			process.runAsync(args, args.length, () => {});
-			this.log("Asked taskkill to remove stale helper PID " + pid);
-		}
-		catch (e) {
-			this.log("Could not kill stale helper: " + e);
-		}
-	},
-
 	restartHelper: async function () {
 		this.log("Manual helper restart requested");
+		if (this.retryTimer) {
+			clearTimeout(this.retryTimer);
+			this.retryTimer = null;
+		}
 		let oldPid = this.helperInfo && this.helperInfo.helperPid;
 		this.sendRaw("SHUTDOWN_HELPER");
 		this.closeConnection();
+		this.helperProcess = null;
 		this.helperReady = false;
-		await this.wait(700);
-		if (oldPid) {
-			this.killProcess(oldPid);
-			await this.wait(300);
-		}
+		await this.wait(300);
 		this.helperRestartCount = 0;
 		try {
-			await this.startHelper(true);
+			await this.startHelper(true, oldPid || 0);
 		}
 		catch (e) {
 			this.lastError = e && e.message ? e.message : String(e);
@@ -879,6 +999,7 @@ var ZoteroInTray = {
 	connect: async function (info) {
 		try {
 			this.closeConnection();
+			let seq = ++this._connSeq;
 			let socketService = Cc["@mozilla.org/network/socket-transport-service;1"]
 				.getService(Ci.nsISocketTransportService);
 			let transport = socketService.createTransport(
@@ -895,6 +1016,7 @@ var ZoteroInTray = {
 			this.input = input;
 			this.output = output;
 			this.rxBuffer = "";
+			this._textDecoder = new TextDecoder("utf-8", { stream: true });
 
 			let readyResolve;
 			let readyPromise = new Promise((resolve) => { readyResolve = resolve; });
@@ -906,15 +1028,33 @@ var ZoteroInTray = {
 			let listener = {
 				onStartRequest: function () {},
 				onStopRequest: function (request, statusCode) {
+					if (self._connSeq !== seq) {
+						return;
+					}
 					self.log("IPC stream stopped: " + statusCode);
-					self.handleDisconnect();
+					if (self.helperReady) {
+						self.handleDisconnect();
+					}
+					else {
+						self.closeConnection();
+					}
 				},
 				onDataAvailable: function (request, stream, offset, count) {
+					if (self._connSeq !== seq) {
+						return;
+					}
 					try {
 						let scriptable = Cc["@mozilla.org/scriptableinputstream;1"]
 							.createInstance(Ci.nsIScriptableInputStream);
 						scriptable.init(stream);
-						self.rxBuffer += scriptable.read(count);
+						let raw = scriptable.readBytes(count);
+						let bytes = new Uint8Array(raw.length);
+						for (let i = 0; i < raw.length; i++) {
+							bytes[i] = raw.charCodeAt(i) & 0xff;
+						}
+						self.rxBuffer += self._textDecoder
+							? self._textDecoder.decode(bytes, { stream: true })
+							: raw;
 						self.processRxBuffer();
 					}
 					catch (e) {
@@ -930,12 +1070,24 @@ var ZoteroInTray = {
 				readyPromise,
 				this.wait(5000).then(() => false)
 			]);
-			if (!ready) {
-				this.log("Helper did not send READY");
+			if (!ready || this._connSeq !== seq) {
+				if (this._connSeq === seq) {
+					this.log("Helper did not send READY");
+					this.closeConnection();
+				}
+				return false;
+			}
+			if (info.protocol !== this.IPC_PROTOCOL) {
+				// A same-version update can leave the previous helper running.
+				this.sendRaw("SHUTDOWN_HELPER");
 				this.closeConnection();
 				return false;
 			}
 
+			if (this.retryTimer) {
+				clearTimeout(this.retryTimer);
+				this.retryTimer = null;
+			}
 			this.helperInfo = info;
 			this.helperReady = true;
 			this.helperFailed = false;
@@ -944,11 +1096,12 @@ var ZoteroInTray = {
 			this.log("Helper connected (pid " + info.helperPid + ", port " + info.port + ")");
 
 			this.sendRaw("SET_LANG " + (Zotero.locale || "en-US"));
+			this.sendRaw("SET_AUTOHIDE " + (this.getPref("startup.autohide", false) ? "1" : "0"));
 			this.sendRaw("SET_HOTKEY " + (this.getPref("hotkey", this.DEFAULT_HOTKEY) || ""));
 			this.sendRaw("SET_MENU " + this.getMenuOptions());
 			this.sendRaw("SET_CLICK " + this.getPref("tray.click", "toggle"));
-			this.sendRaw("SET_AUTOSTART " + (this.getPref("startup.autostart", false) ? "1" : "0"));
 			this.lockExistingWindows();
+			this.syncMainWindows();
 			return true;
 		}
 		catch (e) {
@@ -983,8 +1136,53 @@ var ZoteroInTray = {
 				}
 				break;
 			case "AUTOSTART_STATE":
-			case "AUTOSTART_CHANGED":
-				this.setPref("startup.autostart", argument === "1");
+			case "AUTOSTART_CHANGED": {
+				let enabled = argument === "1";
+				if (this.getPref("startup.autostart", false) !== enabled) {
+					this._syncingAutostart = true;
+					try {
+						this.setPref("startup.autostart", enabled);
+					}
+					finally {
+						this._syncingAutostart = false;
+					}
+				}
+				break;
+			}
+			case "HOTKEY_RESULT": {
+				let ok = argument === "OK" || argument.startsWith("OK ");
+				let payload = ok
+					? (argument.length > 3 ? argument.substring(3).trim() : "")
+					: (argument.startsWith("ERR ") ? argument.substring(4).trim() : argument);
+				let status = {
+					ok: ok,
+					hotkey: ok ? payload : (this.getPref("hotkey", this.DEFAULT_HOTKEY) || ""),
+					error: ok ? "" : payload
+				};
+				this.lastHotkeyStatus = status;
+				let waiters = this._hotkeyWaiters.splice(0);
+				for (let resolve of waiters) {
+					try {
+						resolve(status);
+					}
+					catch (e) {}
+				}
+				break;
+			}
+			case "WINDOW_SHOWN": {
+				let waiters = this._shownWaiters.splice(0);
+				for (let resolve of waiters) {
+					try {
+						resolve(true);
+					}
+					catch (e) {}
+				}
+				break;
+			}
+			case "SHIFT_STATE":
+				if (this._shiftQuery) {
+					this._shiftQuery(argument === "1");
+				}
 				break;
 			case "QUIT":
 				this.quitZotero(false);
@@ -1013,10 +1211,21 @@ var ZoteroInTray = {
 			return false;
 		}
 		try {
-			let data = line + "\n";
-			this.output.write(data, data.length);
+			let bytes = new TextEncoder().encode(line + "\n");
+			let raw = "";
+			for (let i = 0; i < bytes.length; i++) {
+				raw += String.fromCharCode(bytes[i]);
+			}
+			let offset = 0;
+			while (offset < raw.length) {
+				let written = this.output.write(raw.substring(offset), raw.length - offset);
+				if (written <= 0) {
+					break;
+				}
+				offset += written;
+			}
 			this.output.flush();
-			return true;
+			return offset === raw.length;
 		}
 		catch (e) {
 			this.log("IPC write failed: " + e);
@@ -1032,8 +1241,33 @@ var ZoteroInTray = {
 	},
 
 	closeConnection: function () {
+		this._connSeq++;
 		this.helperReady = false;
+		if (this._shiftQuery) {
+			this._shiftQuery(false);
+		}
+		this.lastHotkeyStatus = null;
+		let pendingReady = this.readyResolve;
 		this.readyResolve = null;
+		if (pendingReady) {
+			try {
+				pendingReady(false);
+			}
+			catch (e) {}
+		}
+		this._textDecoder = null;
+		for (let resolve of this._hotkeyWaiters.splice(0)) {
+			try {
+				resolve({ ok: false, hotkey: this.getPref("hotkey", this.DEFAULT_HOTKEY), error: "disconnected" });
+			}
+			catch (e) {}
+		}
+		for (let resolve of this._shownWaiters.splice(0)) {
+			try {
+				resolve(false);
+			}
+			catch (e) {}
+		}
 		try {
 			if (this.output) {
 				this.output.close();
@@ -1074,43 +1308,128 @@ var ZoteroInTray = {
 	// Actions requested by the tray
 	// ---------------------------------------------------------------------
 
-	doSync: function () {
+	doSync: async function () {
 		try {
-			Zotero.Sync.Runner.sync();
+			let sync = Zotero.Sync.Runner.sync();
+			this.send("SYNC_STARTED");
+			await sync;
 		}
 		catch (e) {
 			this.log("Sync failed: " + e);
-			this.notify("Minimize to Tray", "同步启动失败：" + e.message);
+			if (!this.send("SYNC_FAILED")) {
+				let message = e && e.message ? e.message : String(e);
+				this.notify("Minimize to Tray", this.t("同步失败：" + message, "Sync failed: " + message));
+			}
 		}
 	},
 
-	doLookup: function () {
+	doLookup: async function () {
 		try {
 			let windows = Zotero.getMainWindows();
 			if (!windows.length) {
 				return;
 			}
-			let win = windows[0];
+			let win = windows.find((w) => w === Services.wm.getMostRecentWindow("navigator:browser")) || windows[0];
+			if (this.helperReady) {
+				let shownPromise = new Promise((resolve) => {
+					this._shownWaiters.push(resolve);
+				});
+				this.send("SHOW");
+				await Promise.race([shownPromise, this.wait(800)]);
+			}
+			for (let i = 0; i < 12; i++) {
+				if (!win.document || !win.document.hidden) {
+					break;
+				}
+				await this.wait(50);
+			}
 			win.focus();
-			setTimeout(() => {
-				try {
-					if (win.Zotero_Lookup && win.Zotero_Lookup.showPanel) {
-						win.Zotero_Lookup.showPanel();
-					}
+			await this.wait(200);
+			try {
+				if (win.Zotero_Lookup && win.Zotero_Lookup.showPanel) {
+					win.Zotero_Lookup.showPanel();
 				}
-				catch (e) {
-					this.log("Lookup panel failed: " + e);
-				}
-			}, 200);
+			}
+			catch (e) {
+				this.log("Lookup panel failed: " + e);
+			}
 		}
 		catch (e) {
 			this.log("Lookup failed: " + e);
 		}
 	},
 
-	openPreferences: function () {
+	setHotkey: async function (value) {
+		let spec = value || "";
+		let previousHotkey = this.getPref("hotkey", this.DEFAULT_HOTKEY) || "";
+		if (!this.helperReady) {
+			this._settingHotkeyFromUI = true;
+			try {
+				this.setPref("hotkey", spec);
+			}
+			finally {
+				this._settingHotkeyFromUI = false;
+			}
+			let status = { ok: true, pending: true, hotkey: spec, error: "" };
+			this.lastHotkeyStatus = status;
+			return status;
+		}
+		let resultPromise = new Promise((resolve) => {
+			this._hotkeyWaiters.push(resolve);
+		});
+		this.send("SET_HOTKEY_NOW " + spec);
+		let result = await Promise.race([
+			resultPromise,
+			this.wait(3000).then(() => ({ ok: false, hotkey: spec, error: "timeout" }))
+		]);
+		if (result && result.ok) {
+			this._settingHotkeyFromUI = true;
+			try {
+				this.setPref("hotkey", spec);
+			}
+			finally {
+				this._settingHotkeyFromUI = false;
+			}
+			this.lastHotkeyStatus = { ok: true, hotkey: spec, error: "" };
+			return { ok: true, hotkey: spec, error: "" };
+		}
+		let err = (result && result.error) || "timeout";
+		this.lastHotkeyStatus = previousHotkey
+			? { ok: true, hotkey: previousHotkey, error: "" }
+			: { ok: false, hotkey: "", error: err };
+		return {
+			ok: false,
+			hotkey: spec,
+			activeHotkey: previousHotkey,
+			error: err
+		};
+	},
+
+	openPreferences: async function () {
 		try {
-			Zotero.Utilities.Internal.openPreferences(this.prefPaneID);
+			let win = await Zotero.Utilities.Internal.openPreferences(this.prefPaneID);
+			for (let i = 0; i < 40 && !this.isShuttingDown; i++) {
+				win = win || Services.wm.getMostRecentWindow("zotero:pref");
+				if (win && win.closed) {
+					return;
+				}
+				let doc = win && win.document;
+				if (doc && doc.readyState === "complete" && doc.documentElement
+					&& doc.documentElement.getAttribute("windowtype") === "zotero:pref") {
+					let hex = this.getWindowNativeHandle(win);
+					if (hex && this.send("SHOW_WINDOW " + hex)) {
+						return;
+					}
+					if (!this.helperReady) {
+						win.focus();
+						return;
+					}
+				}
+				await this.wait(50);
+			}
+			if (win && !win.closed && !this.isShuttingDown) {
+				win.focus();
+			}
 		}
 		catch (e) {
 			this.log("Could not open preferences: " + e);
@@ -1118,11 +1437,42 @@ var ZoteroInTray = {
 	},
 
 	openLogs: function () {
-		this.send("OPEN_LOGS");
+		if (this.helperReady && this.send("OPEN_LOGS")) {
+			return;
+		}
+		try {
+			let parent = this.getLocalAppDataDir();
+			let logs = parent.clone();
+			logs.append("logs");
+			try {
+				if (!logs.exists()) {
+					logs.create(Ci.nsIFile.DIRECTORY_TYPE, 0o755);
+				}
+				logs.launch();
+				return;
+			}
+			catch (e) { this.log("Could not open logs folder: " + e); }
+			parent.launch();
+		}
+		catch (e) {
+			this.log("Could not open ZoteroTray folder: " + e);
+			this.notify("Minimize to Tray", this.t("无法打开日志文件夹。", "Could not open the log folder."));
+		}
 	},
 
 	openDataFolder: function () {
-		this.send("OPEN_DATA");
+		if (this.helperReady && this.send("OPEN_DATA")) {
+			return;
+		}
+		try {
+			let dir = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+			dir.initWithPath(Zotero.DataDirectory.dir);
+			dir.launch();
+		}
+		catch (e) {
+			this.log("Could not open data folder: " + e);
+			this.notify("Minimize to Tray", this.t("无法打开 Zotero 数据文件夹。", "Could not open the Zotero data folder."));
+		}
 	},
 
 	getStatus: function () {
@@ -1132,6 +1482,7 @@ var ZoteroInTray = {
 			helperVersion: this.helperInfo ? this.helperInfo.version : null,
 			helperPath: this.helperPath,
 			hotkey: this.getPref("hotkey", this.DEFAULT_HOTKEY),
+			hotkeyStatus: this.lastHotkeyStatus,
 			logDir: (() => {
 				try {
 					let dir = this.getLocalAppDataDir();
@@ -1167,17 +1518,70 @@ var ZoteroInTray = {
 	// Window callbacks
 	// ---------------------------------------------------------------------
 
+	getWindowNativeHandle: function (win) {
+		try {
+			let baseWindow = win && win.docShell && win.docShell.treeOwner
+				? win.docShell.treeOwner.QueryInterface(Ci.nsIBaseWindow)
+				: null;
+			let handle = baseWindow && baseWindow.nativeHandle;
+			if (!handle) {
+				return "";
+			}
+			let hex = String(handle).trim().replace(/^0x/i, "");
+			if (/^[0-9a-fA-F]+$/.test(hex) && !/^0+$/.test(hex)) {
+				return hex;
+			}
+		}
+		catch (e) {}
+		return "";
+	},
+
+	syncMainWindows: function () {
+		if (!this.helperReady) {
+			return;
+		}
+		try {
+			let windows = Zotero.getMainWindows();
+			for (let win of windows) {
+				let hex = this.getWindowNativeHandle(win);
+				if (hex) {
+					this.send("WINDOW_ADD " + hex);
+				}
+			}
+			this.send("DISCOVER");
+		}
+		catch (e) {
+			this.log("syncMainWindows failed: " + e);
+		}
+	},
+
 	onMainWindowLoad: function (window) {
 		this.log("Main window loaded");
 		this.lockWindow(window);
 		if (this.helperReady) {
-			// The helper discovers windows by PID; nothing else to send.
+			let hex = this.getWindowNativeHandle(window);
+			if (hex) {
+				this.send("WINDOW_ADD " + hex);
+			}
+			this.send("DISCOVER");
+			setTimeout(() => {
+				if (this.helperReady && !this.isShuttingDown) {
+					this.syncMainWindows();
+				}
+			}, 300);
 		}
 	},
 
 	onMainWindowUnload: function (window) {
 		this.log("Main window unloaded");
+		let hex = this.getWindowNativeHandle(window);
 		this.unlockWindow(window);
+		if (this.helperReady) {
+			if (hex) {
+				this.send("WINDOW_REMOVE " + hex);
+			}
+			this.send("DISCOVER");
+		}
 	}
 };
 
@@ -1189,8 +1593,8 @@ function uninstall() {
 	ZoteroInTray.log("Uninstall event");
 }
 
-function startup({ id, version, rootURI }) {
-	return ZoteroInTray.init({ id, version, rootURI });
+function startup({ id, version, rootURI }, reason) {
+	return ZoteroInTray.init({ id, version, rootURI }, reason);
 }
 
 function shutdown() {

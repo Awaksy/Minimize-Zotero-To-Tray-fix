@@ -1,8 +1,8 @@
-# Minimize Zotero To Tray 2.0.1
+# Minimize Zotero To Tray 2.0.2
 
 把 Zotero 关到系统托盘，需要时用托盘图标或全局热键叫回来；**右键托盘可以直接重启或彻底退出 Zotero**。
 
-Minimize Zotero To Tray 的 2.0.1 修复分支，针对 Zotero 10 / Windows 11 重写了托盘助手，并修复了关闭到托盘、重启和退出相关的问题。
+Minimize Zotero To Tray 的 2.0.2 修复分支，针对 Zotero 10 / Windows 11 重写了托盘助手，并修复了关闭到托盘、最大化恢复、多窗口纳管、热键反馈和重启退出相关的问题。
 
 ## 界面
 
@@ -30,7 +30,7 @@ Minimize Zotero To Tray 的 2.0.1 修复分支，针对 Zotero 10 / Windows 11 �
   - 关于
   - **退出 Zotero**（菜单最底部）
 - **全局热键**：默认 `Ctrl+Alt+Z`，可在偏好页里录制任意组合键。
-- **启动自动隐藏**：适合开机自启，Zotero 启动后直接待在托盘。
+- **开机自动启动时隐藏到托盘**：开启此选项后，只有 Windows 开机自动启动 Zotero 时才会收进托盘。手动打开或从托盘重启 Zotero 时，窗口正常显示。
 - **关闭行为可选**：最小化到托盘 / 直接退出 / 每次询问；按住 Shift 点关闭 = 直接退出。
 - **安全兜底**：托盘助手没有连上时，插件不会拦截关闭，也不会自动隐藏，避免出现“窗口没了、托盘也叫不出来”的锁死。
 - **不会重复图标**：单实例互斥量 + 父进程看门狗；Zotero 退出或崩溃，助手立即退出。
@@ -49,7 +49,7 @@ Minimize Zotero To Tray 的 2.0.1 修复分支，针对 Zotero 10 / Windows 11 �
 
 ## 安装
 
-1. 下载/构建 `minimize-zotero-to-tray-2.0.1.xpi`。
+1. 下载/构建 `minimize-zotero-to-tray-2.0.2.xpi`。
 2. Zotero → 工具 → 插件 → 齿轮 → 从文件安装。
 3. 选择 XPI，安装后重启 Zotero。
 4. 右键托盘图标，应能看到“重启 Zotero / 退出 Zotero”。
@@ -69,10 +69,11 @@ Minimize Zotero To Tray 的 2.0.1 修复分支，针对 Zotero 10 / Windows 11 �
 
 Zotero → 编辑 → 设置 → 托盘（插件注册的页面）：
 
-- 关闭主窗口时的行为
-- 启动时自动隐藏到托盘
-- 开机自动启动 Zotero
-- 全局热键录制 / 清除 / 恢复默认
+- 关闭主窗口时的行为（含「每次询问」弹窗中的“记住我的选择”）
+- 左键点击托盘图标的行为（切换显示 / 隐藏 vs 总是显示并置顶）
+- 开机自动启动时隐藏到托盘（需开启“开机自动启动 Zotero”，手动打开和从托盘重启时保持显示）
+- 开机自动启动 Zotero（保留 `-profile` / `-datadir` 等原始启动参数，并以系统注册表实际状态为准）
+- 全局热键录制 / 清除 / 恢复默认（即时反馈热键占用冲突）
 - 托盘菜单项开关（立即同步、按标识符添加、打开数据文件夹）
 - 诊断：助手连接状态、PID、版本；重启托盘助手、打开日志/数据文件夹
 
@@ -87,7 +88,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 脚本会：
 
 1. 用 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 编译 `helper/ZoteroTrayHelper.cs`；
-2. 把 `addon/` 打包成 `minimize-zotero-to-tray-2.0.1.xpi`。
+2. 把 `addon/` 打包成 `minimize-zotero-to-tray-2.0.2.xpi`。
 
 ## 架构
 
@@ -104,9 +105,9 @@ C# 托盘助手 ZoteroTrayHelper.exe
   └─ 重启时按启动时捕获的原始命令行重新拉起 Zotero
 ```
 
-助手在启动时用 WMI 读取 Zotero 的完整命令行（含 `-profile`、`-datadir` 等），重启时原样复用；因此自定义 profile / 数据目录也不会丢。
+助手在启动时用 WMI 读取 Zotero 的完整命令行（含 `-profile`、`-datadir` 等），重启和设置开机自启时均原样复用；因此自定义 profile / 数据目录也不会丢。
 
-2.0.1 从安装包 manifest 读取版本，并在复用助手前比对文件内容。手动替换 XPI 后，即使插件管理器的版本标签暂时没有刷新，也会使用安装包中的实际助手。
+2.0.2 从安装包 manifest 读取版本，并在复用助手前比对文件内容。手动替换 XPI 后，即使插件管理器的版本标签暂时没有刷新，也会使用安装包中的实际助手。
 
 ## 日志与排查
 
@@ -124,15 +125,22 @@ C# 托盘助手 ZoteroTrayHelper.exe
 
 ```
 addon/
-  bootstrap.js        插件主逻辑
-  manifest.json       2.0.1，update_url 指向 updates.invalid
-  prefs.js            默认偏好
-  preferences.xhtml   偏好页
-  preferences.js      偏好页交互 / 热键录制
-  preferences.css
-  bin/zotero_128.ico
-helper/ZoteroTrayHelper.cs   C# 助手源码
-scripts/build.ps1
+  bootstrap.js                 插件主逻辑（关闭拦截、助手管理、IPC、本地兜底）
+  manifest.json                2.0.2，update_url 指向 updates.invalid
+  prefs.js                     默认偏好
+  preferences.xhtml            偏好页结构
+  preferences.js               偏好页交互 / event.code 热键录制
+  preferences.css              浅色 / 深色自适应样式
+  bin/zotero_128.ico           托盘与可执行文件图标
+  content/icons/favicon.png    插件管理器图标
+  content/icons/tray-pane.svg  偏好页侧栏单色 SVG 图标
+docs/
+  preferences.png              偏好页截图
+  tray-menu-2.0.1.png          托盘右键菜单截图
+helper/
+  ZoteroTrayHelper.cs          C# 托盘助手源码（高 DPI、Win11 浅/深色自适应菜单）
+scripts/
+  build.ps1                    编译助手与打包 XPI 脚本
 ```
 
 `addon/bin/ZoteroTrayHelper.exe` 和 `.xpi` 由构建脚本生成，不放进仓库。
@@ -140,5 +148,3 @@ scripts/build.ps1
 ## License
 
 MIT License，见 [LICENSE](LICENSE)。本项目基于原项目的 MIT 代码重写，原始版权声明保留在 LICENSE 中。
-
-MIT，见 [LICENSE](LICENSE)。原项目版权归 B3000Kcn；本仓库是个人适配分支。

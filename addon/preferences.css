@@ -1,27 +1,154 @@
+#zotero-in-tray-pane {
+    --zit-muted: #6B6A65;
+    --zit-error: #B83B28;
+    --zit-success: #246A3C;
+    --zit-input-bg: #FFFFFF;
+    --zit-input-border: #A7A6A3;
+    --zit-focus: #2368C4;
+}
+
+#zotero-in-tray-pane.zit-dark {
+    --zit-muted: #B0AEA6;
+    --zit-error: #F28B7A;
+    --zit-success: #7AD19B;
+    --zit-input-bg: #262626;
+    --zit-input-border: #6A6A6A;
+    --zit-focus: #87B5FF;
+}
+
 #zotero-in-tray-pane groupbox {
-    margin-bottom: 20px;
+    margin: 0 0 10px;
+    padding: 0;
+    border: 0;
+}
+
+#zotero-in-tray-pane groupbox:last-child {
+    margin-bottom: 0;
 }
 
 #zotero-in-tray-pane .zit-heading {
     font-size: 16px;
     font-weight: 600;
-    margin: 0 0 10px 0;
+    line-height: 1.3;
+    margin: 0 0 4px;
     color: inherit;
 }
 
 #zotero-in-tray-pane description {
+    margin: 3px 0;
+    line-height: 1.4;
+}
+
+#zotero-in-tray-pane .zit-sublabel {
+    margin-top: 5px;
+}
+
+#zotero-in-tray-pane .zit-radio-row {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 16px;
     margin: 4px 0;
 }
 
+#zotero-in-tray-pane .zit-radio-row radio {
+    margin: 0;
+}
+
+#zotero-in-tray-pane checkbox {
+    margin: 4px 0 0 0;
+}
+
+#zotero-in-tray-pane .zit-indent {
+    margin-inline-start: 24px;
+}
+
+#zotero-in-tray-pane .zit-indent-2 {
+    margin-inline-start: 44px;
+}
+
+#zotero-in-tray-pane #startup-autohide-hint.is-disabled {
+    opacity: 0.65;
+}
+
 #zotero-in-tray-pane .muted {
-    color: #6B6A65;
-    font-size: 0.92em;
+    color: var(--zit-muted);
+    font-size: 12px;
+    line-height: 1.5;
 }
 
 #zotero-in-tray-pane #hotkey-input {
-    margin-right: 8px;
+    box-sizing: border-box;
+    width: 238px;
+    min-width: 0;
+    font: inherit;
+    margin-right: 6px;
+    padding: 4px 8px;
+    border: 1px solid var(--zit-input-border);
+    border-radius: 4px;
+    background: var(--zit-input-bg);
+    color: inherit;
+    cursor: pointer;
 }
 
-#zotero-in-tray-pane #status-text {
-    font-family: monospace;
+#zotero-in-tray-pane #hotkey-input:focus {
+    border-color: var(--zit-focus);
+    outline: 1px solid var(--zit-focus);
+}
+
+#zotero-in-tray-pane #hotkey-input.is-recording::placeholder {
+    color: var(--zit-muted);
+    opacity: 1;
+}
+
+#zotero-in-tray-pane #hotkey-status:empty {
+    display: none;
+}
+
+#zotero-in-tray-pane #hotkey-status.is-error {
+    color: var(--zit-error);
+}
+
+#zotero-in-tray-pane #hotkey-status.is-success {
+    color: var(--zit-success);
+}
+
+#zotero-in-tray-pane .zit-menu-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 16px;
+    align-items: start;
+    justify-items: start;
+}
+
+#zotero-in-tray-pane .zit-menu-row checkbox {
+    margin: 2px 0;
+}
+
+#zotero-in-tray-pane .zit-actions {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 3px 0;
+}
+
+#zotero-in-tray-pane .zit-status-row {
+    gap: 6px;
+}
+
+#zotero-in-tray-pane #status-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--zit-muted);
+}
+
+#zotero-in-tray-pane #status-dot[data-state="connected"] {
+    background: var(--zit-success);
+}
+
+#zotero-in-tray-pane #status-dot[data-state="disconnected"] {
+    background: var(--zit-error);
 }

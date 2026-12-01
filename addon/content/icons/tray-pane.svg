@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"
+     style="color-scheme: light dark; color: CanvasText" fill="currentColor">
+  <g fill="context-fill currentColor">
+    <path d="M3 1.5h10a2 2 0 0 1 2 2V8h-1.25V3.5a.75.75 0 0 0-.75-.75H3a.75.75 0 0 0-.75.75V8H1V3.5a2 2 0 0 1 2-2Z"/>
+    <path d="M8.63 5.25a.63.63 0 0 0-1.26 0v3.24L6.44 7.55a.63.63 0 1 0-.89.89l2 2a.63.63 0 0 0 .89 0l2-2a.63.63 0 0 0-.89-.89l-.92.94V5.25Z"/>
+    <path d="M1 10h1.25v2.5c0 .41.34.75.75.75h10c.41 0 .75-.34.75-.75V10H15v2.5a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V10Z"/>
+  </g>
+</svg>

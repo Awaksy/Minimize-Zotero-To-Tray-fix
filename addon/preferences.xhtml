@@ -7,14 +7,20 @@
         <html:h2 id="heading-behavior" class="zit-heading">托盘行为</html:h2>
         <vbox>
             <description id="close-hint">关闭 Zotero 主窗口时：</description>
-            <radiogroup id="close-action" orient="vertical">
+            <radiogroup id="close-action" orient="horizontal" class="zit-radio-row">
                 <radio id="close-tray" value="tray" label="最小化到托盘"/>
                 <radio id="close-quit" value="quit" label="退出 Zotero"/>
                 <radio id="close-ask" value="ask" label="每次询问"/>
             </radiogroup>
             <description id="close-hint-2" class="muted">按住 Shift 再关闭窗口会直接退出 Zotero。</description>
-            <checkbox id="startup-autohide" label="启动时自动隐藏到托盘"/>
+            <description id="tray-click-hint" class="zit-sublabel">左键点击托盘图标时：</description>
+            <radiogroup id="tray-click" orient="horizontal" class="zit-radio-row">
+                <radio id="click-toggle" value="toggle" label="切换显示 / 隐藏"/>
+                <radio id="click-show" value="show" label="总是显示并置顶"/>
+            </radiogroup>
             <checkbox id="startup-autostart" label="开机自动启动 Zotero"/>
+            <checkbox id="startup-autohide" class="zit-indent" label="开机自动启动时隐藏到托盘"/>
+            <description id="startup-autohide-hint" class="muted zit-indent-2">仅电脑开机自动启动时静默收进托盘；手动打开或重启 Zotero 时保持正常显示。</description>
         </vbox>
     </groupbox>
 
@@ -22,30 +28,32 @@
         <html:h2 id="heading-hotkey" class="zit-heading">全局热键</html:h2>
         <vbox>
             <hbox align="center">
-                <html:input id="hotkey-input" type="text" readonly="readonly"
-                            style="width: 240px; font-family: monospace;"/>
+                <html:input id="hotkey-input" type="text" readonly="readonly" aria-describedby="hotkey-hint"/>
                 <button id="hotkey-clear" label="清除"/>
                 <button id="hotkey-reset" label="恢复默认"/>
             </hbox>
-            <description id="hotkey-hint">点击输入框后按下新的组合键。至少需要一个修饰键（Ctrl / Alt / Shift / Win）。</description>
-            <description id="hotkey-status" class="muted"></description>
+            <description id="hotkey-hint" class="muted">支持 Ctrl / Alt / Shift + 按键，或单独使用 F1–F24。Esc / Backspace / Delete 可清除热键。部分 Win 组合键由 Windows 保留。</description>
+            <description id="hotkey-status" class="muted" aria-live="polite"></description>
         </vbox>
     </groupbox>
 
     <groupbox id="group-menu">
         <html:h2 id="heading-menu" class="zit-heading">托盘菜单</html:h2>
-        <vbox>
+        <hbox class="zit-menu-row">
             <checkbox id="menu-sync" label="显示“立即同步”"/>
             <checkbox id="menu-lookup" label="显示“按标识符添加条目”"/>
             <checkbox id="menu-opendata" label="显示“打开数据文件夹”"/>
-        </vbox>
+        </hbox>
     </groupbox>
 
     <groupbox id="group-diagnostics">
         <html:h2 id="heading-diagnostics" class="zit-heading">诊断</html:h2>
         <vbox>
-            <description id="status-text">状态：正在检查…</description>
-            <hbox>
+            <hbox class="zit-status-row" align="center">
+                <html:span id="status-dot" aria-hidden="true"/>
+                <description id="status-text">状态：正在检查…</description>
+            </hbox>
+            <hbox class="zit-actions">
                 <button id="restart-helper" label="重启托盘助手"/>
                 <button id="open-logs" label="打开日志文件夹"/>
                 <button id="open-data" label="打开数据文件夹"/>

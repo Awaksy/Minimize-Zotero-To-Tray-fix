@@ -25,6 +25,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -34,8 +35,8 @@ using WinTimer = System.Windows.Forms.Timer;
 [assembly: AssemblyTitle("Zotero Tray Helper")]
 [assembly: AssemblyDescription("Tray companion for the Minimize Zotero To Tray plugin")]
 [assembly: AssemblyProduct("Minimize Zotero To Tray")]
-[assembly: AssemblyVersion("2.0.1.0")]
-[assembly: AssemblyFileVersion("2.0.1.0")]
+[assembly: AssemblyVersion("2.0.2.0")]
+[assembly: AssemblyFileVersion("2.0.2.0")]
 
 namespace ZoteroTray
 {
@@ -44,6 +45,7 @@ namespace ZoteroTray
 		[STAThread]
 		private static void Main(string[] args)
 		{
+			EnableDpiAwareness();
 			Options options = Options.Parse(args);
 			Logger.Init(options.LogDir, options.ZoteroPid);
 
@@ -57,13 +59,26 @@ namespace ZoteroTray
 
 			Application.EnableVisualStyles();
 			Application.SetCompatibleTextRenderingDefault(false);
+			Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+			Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+			{
+				Logger.Log("UI thread exception: " + e.Exception);
+			};
 
 			bool createdNew;
 			Mutex mutex = new Mutex(true, @"Local\ZoteroTrayHelper_" + options.ZoteroPid, out createdNew);
 			if (!createdNew)
 			{
-				Logger.Log("A helper for this Zotero process is already running; exiting.");
-				return;
+				if (!WaitForReplacedHelper(mutex, options.ReplacePid))
+				{
+					Logger.Log("A helper for this Zotero process is already running; exiting.");
+					try { mutex.Close(); } catch {}
+					return;
+				}
+			}
+			else if (options.ReplacePid > 0)
+			{
+				CleanupStaleHelper(options.ReplacePid);
 			}
 
 			try
@@ -78,6 +93,85 @@ namespace ZoteroTray
 				Logger.Log("Fatal error: " + ex);
 				MessageBox.Show("Zotero Tray Helper failed to start:\n\n" + ex.Message,
 					"Zotero Tray Helper", MessageBoxButtons.OK, MessageBoxIcon.Error);
+			}
+		}
+
+		private static void EnableDpiAwareness()
+		{
+			try
+			{
+				if (NativeMethods.SetProcessDpiAwarenessContext(new IntPtr(-4)))
+				{
+					return;
+				}
+			}
+			catch (EntryPointNotFoundException) {}
+			NativeMethods.SetProcessDPIAware();
+		}
+
+		private static bool WaitForReplacedHelper(Mutex mutex, int replacePid)
+		{
+			if (replacePid <= 0 || replacePid == Process.GetCurrentProcess().Id)
+			{
+				return false;
+			}
+			try
+			{
+				if (mutex.WaitOne(1200))
+				{
+					return true;
+				}
+			}
+			catch (AbandonedMutexException)
+			{
+				return true;
+			}
+			catch
+			{
+			}
+			CleanupStaleHelper(replacePid);
+			try
+			{
+				return mutex.WaitOne(1500);
+			}
+			catch (AbandonedMutexException)
+			{
+				return true;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private static void CleanupStaleHelper(int replacePid)
+		{
+			if (replacePid <= 0 || replacePid == Process.GetCurrentProcess().Id)
+			{
+				return;
+			}
+			try
+			{
+				Process proc = Process.GetProcessById(replacePid);
+				if (proc.HasExited)
+				{
+					return;
+				}
+				if (!proc.ProcessName.StartsWith("ZoteroTrayHelper", StringComparison.OrdinalIgnoreCase))
+				{
+					Logger.Log("Refusing to terminate non-helper PID " + replacePid + " (" + proc.ProcessName + ")");
+					return;
+				}
+				if (!proc.WaitForExit(1000))
+				{
+					proc.Kill();
+					proc.WaitForExit(1500);
+					Logger.Log("Removed stale helper PID " + replacePid);
+				}
+			}
+			catch (Exception ex)
+			{
+				Logger.Log("Could not clean up stale helper PID " + replacePid + ": " + ex.Message);
 			}
 		}
 	}
@@ -99,6 +193,7 @@ namespace ZoteroTray
 		public string ClickMode = "toggle";
 		public string PluginVersion = "";
 		public int SelfTestSeconds;
+		public int ReplacePid;
 
 		public static Options Parse(string[] args)
 		{
@@ -158,6 +253,9 @@ namespace ZoteroTray
 						break;
 					case "selftest":
 						Int32.TryParse(value, out o.SelfTestSeconds);
+						break;
+					case "replace-pid":
+						Int32.TryParse(value, out o.ReplacePid);
 						break;
 				}
 			}
@@ -257,10 +355,34 @@ namespace ZoteroTray
 				RotateIfNeeded();
 				Log("=== Zotero Tray Helper starting (helper pid " + Process.GetCurrentProcess().Id + ", zotero pid " + pid + ") ===");
 				Log("Helper version: " + Assembly.GetExecutingAssembly().GetName().Version);
+				PruneOldLogs(dir);
 			}
 			catch
 			{
 				_file = null;
+			}
+		}
+
+		private static void PruneOldLogs(string dir)
+		{
+			try
+			{
+				FileInfo[] logs = new DirectoryInfo(dir).GetFiles("helper-*.log");
+				Array.Sort(logs, (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+				for (int i = 10; i < logs.Length; i++)
+				{
+					try
+					{
+						logs[i].Delete();
+						File.Delete(logs[i].FullName + ".1");
+					}
+					catch (IOException) {}
+					catch (UnauthorizedAccessException) {}
+				}
+			}
+			catch (Exception ex)
+			{
+				Log("Could not prune logs: " + ex.Message);
 			}
 		}
 
@@ -312,8 +434,11 @@ namespace ZoteroTray
 
 	internal sealed class TrayContext : ApplicationContext
 	{
+		private const string AutostartFlag = "-zotero-tray-autostart";
+
 		private readonly Options _options;
 		private readonly Mutex _mutex;
+		private readonly bool _launchedFromAutostart;
 		private readonly WindowManager _windows;
 		private readonly IpcServer _ipc;
 		private readonly HotkeyWindow _hotkeyWindow;
@@ -326,6 +451,8 @@ namespace ZoteroTray
 
 		private NotifyIcon _tray;
 		private ContextMenuStrip _menu;
+		private Font _menuFont;
+		private Form _aboutForm;
 		private ToolStripMenuItem _showHideItem;
 		private ToolStripMenuItem _restartItem;
 		private ToolStripMenuItem _quitItem;
@@ -338,27 +465,52 @@ namespace ZoteroTray
 		private ToolStripMenuItem _aboutItem;
 
 		private bool _pluginConnected;
+		private bool _autoHidePreference;
 		private bool _autoHideDone;
 		private DateTime _autoHideStarted;
 		private bool _pendingAction;
 		private string _pendingActionName = "";
 		private bool _restartRequested;
-		private string _zoteroCommandLine = "";
+		private readonly string _zoteroCommandLine;
 		private WinTimer _hotkeyRetryTimer;
 		private int _hotkeyRetryCount;
 		private string _hotkeySpec = "";
+		private string _lastHotkeyError = "";
 		private bool _parentExited;
 		private bool _exiting;
 		private bool _quitting;
 		private string _tooltipOverride = "";
 		private DateTime _lastClickUtc = DateTime.MinValue;
+		private IntPtr _fgHook = IntPtr.Zero;
+		private NativeMethods.WinEventDelegate _fgHookProc;
+		private IntPtr _lastNonTrayForeground = IntPtr.Zero;
+		private readonly uint _selfPid = (uint)Process.GetCurrentProcess().Id;
 
 		public TrayContext(Options options, Mutex mutex)
 		{
 			_options = options;
+			_autoHidePreference = options.AutoHide;
 			_mutex = mutex;
 			_windows = new WindowManager(options.ZoteroPid);
 			_ipc = new IpcServer(options, this);
+
+			CaptureForegroundIfApp(NativeMethods.GetForegroundWindow());
+			_fgHookProc = new NativeMethods.WinEventDelegate(OnForegroundWinEvent);
+			try
+			{
+				_fgHook = NativeMethods.SetWinEventHook(
+					NativeMethods.EVENT_SYSTEM_FOREGROUND,
+					NativeMethods.EVENT_SYSTEM_FOREGROUND,
+					IntPtr.Zero,
+					_fgHookProc,
+					0,
+					0,
+					NativeMethods.WINEVENT_OUTOFCONTEXT);
+			}
+			catch (Exception ex)
+			{
+				Logger.Log("Could not install foreground hook: " + ex.Message);
+			}
 
 			_uiTimer = new WinTimer();
 			_uiTimer.Interval = 40;
@@ -388,16 +540,16 @@ namespace ZoteroTray
 
 			CreateTray();
 			_hotkeyWindow = new HotkeyWindow();
-			_hotkeyWindow.HotkeyPressed += delegate { Post(ToggleWindows); };
-			RegisterHotkey(options.Hotkey);
+			_hotkeyWindow.HotkeyPressed += delegate { Post(delegate { ToggleWindows("toggle"); }); };
+			RegisterHotkey(options.Hotkey, true, false);
 
 			_ipc.PluginConnected += delegate { Post(OnPluginConnected); };
 			_ipc.PluginDisconnected += delegate { Post(OnPluginDisconnected); };
 			_ipc.CommandReceived += delegate(string line) { Post(delegate { HandleIpcCommand(line); }); };
-			_ipc.Start();
-
 			_zoteroCommandLine = GetZoteroCommandLine(options.ZoteroPid);
+			_launchedFromAutostart = HasAutostartFlag(_zoteroCommandLine);
 			Logger.Log("Zotero command line: " + (string.IsNullOrEmpty(_zoteroCommandLine) ? "(unavailable)" : _zoteroCommandLine));
+			_ipc.Start();
 
 			Thread watcher = new Thread(WatchParentProcess);
 			watcher.IsBackground = true;
@@ -418,10 +570,15 @@ namespace ZoteroTray
 			_menu = new ContextMenuStrip();
 			_menu.ShowImageMargin = false;
 			_menu.ShowCheckMargin = true;
-			_menu.Opening += delegate { UpdateMenu(); };
+			_menu.Font = _menuFont = CreateUiFont();
+			_menu.Opening += delegate
+			{
+				ApplyMenuTheme();
+				UpdateMenu();
+			};
 
 			_showHideItem = new ToolStripMenuItem();
-			_showHideItem.Click += delegate { ToggleWindows(); };
+			_showHideItem.Click += delegate { HideOrShowWindows(); };
 			_menu.Items.Add(_showHideItem);
 
 			_menu.Items.Add(new ToolStripSeparator());
@@ -444,7 +601,11 @@ namespace ZoteroTray
 			_menu.Items.Add(_lookupItem);
 
 			_prefsItem = new ToolStripMenuItem(L("设置…", "Preferences…"));
-			_prefsItem.Click += delegate { SendToPlugin("OPEN_PREFS"); };
+			_prefsItem.Click += delegate
+			{
+				NativeMethods.AllowSetForegroundWindow((uint)_options.ZoteroPid);
+				SendToPlugin("OPEN_PREFS");
+			};
 			_menu.Items.Add(_prefsItem);
 
 			_menu.Items.Add(new ToolStripSeparator());
@@ -470,6 +631,14 @@ namespace ZoteroTray
 
 			_menu.Items.Add(new ToolStripSeparator());
 			_menu.Items.Add(_quitItem);
+			foreach (ToolStripItem item in _menu.Items)
+			{
+				if (item is ToolStripMenuItem)
+				{
+					item.Padding = new Padding(6, 3, 12, 3);
+				}
+			}
+			ApplyMenuTheme();
 
 			_tray = new NotifyIcon();
 			_tray.Icon = LoadTrayIcon();
@@ -488,10 +657,33 @@ namespace ZoteroTray
 					return;
 				}
 				_lastClickUtc = now;
-				ToggleWindows();
+				ToggleWindows(_options.ClickMode);
 			};
 
 			UpdateTrayText();
+		}
+
+		private Font CreateUiFont()
+		{
+			return new Font(L("Microsoft YaHei UI", "Segoe UI"), 9f);
+		}
+
+		private void ApplyMenuTheme()
+		{
+			if (SystemInformation.HighContrast)
+			{
+				_menu.RenderMode = ToolStripRenderMode.System;
+				_menu.ForeColor = SystemColors.MenuText;
+				return;
+			}
+			bool dark = _options.SelfTestSeconds <= 0 && TrayColors.IsDark(true);
+			TrayMenuRenderer renderer = _menu.Renderer as TrayMenuRenderer;
+			if (renderer == null || renderer.Colors.Dark != dark)
+			{
+				TrayColors colors = new TrayColors(dark);
+				_menu.Renderer = new TrayMenuRenderer(colors);
+				_menu.ForeColor = colors.Text;
+			}
 		}
 
 		private static Icon LoadTrayIcon()
@@ -516,6 +708,7 @@ namespace ZoteroTray
 
 		private void UpdateMenu()
 		{
+			_windows.DiscoverFallback();
 			bool anyVisible = _windows.AnyVisible();
 			_showHideItem.Text = anyVisible
 				? L("隐藏到托盘", "Hide to Tray")
@@ -581,52 +774,104 @@ namespace ZoteroTray
 			}
 		}
 
-		private void ToggleWindows()
+		private void OnForegroundWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
 		{
+			CaptureForegroundIfApp(hwnd);
+		}
+
+		private void CaptureForegroundIfApp(IntPtr hwnd)
+		{
+			if (hwnd == IntPtr.Zero || !Util.IsValidHwnd(hwnd))
+			{
+				return;
+			}
+			if (WindowManager.IsTrayOrShellWindow(hwnd, _selfPid))
+			{
+				return;
+			}
+			_lastNonTrayForeground = hwnd;
+			_windows.RememberForeground(hwnd);
+		}
+
+		private void HideOrShowWindows()
+		{
+			_windows.DiscoverFallback();
 			if (_windows.Count == 0)
 			{
-				_windows.DiscoverFallback();
+				Logger.Log("Show/hide menu item clicked but no Zotero main window is known yet.");
+				UpdateTrayText();
+				return;
 			}
+			if (_windows.AnyVisible())
+			{
+				_windows.HideAll();
+			}
+			else
+			{
+				_windows.ShowAll();
+				CaptureForegroundIfApp(NativeMethods.GetForegroundWindow());
+			}
+			UpdateTrayText();
+		}
+
+		private void ToggleWindows(string clickMode)
+		{
+			_windows.DiscoverFallback();
 			if (_windows.Count == 0)
 			{
 				Logger.Log("Toggle requested but no Zotero main window is known yet.");
 				UpdateTrayText();
 				return;
 			}
-			_windows.Toggle(_options.ClickMode);
+			CaptureForegroundIfApp(NativeMethods.GetForegroundWindow());
+			_windows.Toggle(clickMode, _lastNonTrayForeground, _selfPid);
 			UpdateTrayText();
 		}
 
-		private void RegisterHotkey(string spec)
+		private void RegisterHotkey(string spec, bool allowRetry, bool notifyUi)
 		{
-			_hotkeySpec = spec ?? "";
-			if (string.IsNullOrWhiteSpace(_hotkeySpec))
+			string previousSpec = _hotkeySpec ?? "";
+			bool hadRegistered = _hotkeyWindow.IsRegistered;
+			string nextSpec = spec ?? "";
+			if (_hotkeyRetryTimer != null)
 			{
+				_hotkeyRetryTimer.Stop();
+			}
+			if (string.IsNullOrWhiteSpace(nextSpec))
+			{
+				_hotkeySpec = "";
 				_hotkeyWindow.Unregister();
 				_hotkeyRetryCount = 0;
-				if (_hotkeyRetryTimer != null)
-				{
-					_hotkeyRetryTimer.Stop();
-				}
+				_lastHotkeyError = "";
+				_options.Hotkey = "";
 				Logger.Log("No global hotkey configured.");
+				if (notifyUi)
+				{
+					SendToPlugin("HOTKEY_RESULT OK ");
+				}
 				return;
 			}
 
 			string error;
-			if (_hotkeyWindow.Register(_hotkeySpec, out error))
+			if (_hotkeyWindow.Register(nextSpec, out error))
 			{
+				_hotkeySpec = nextSpec;
 				_hotkeyRetryCount = 0;
-				if (_hotkeyRetryTimer != null)
+				_lastHotkeyError = "";
+				_options.Hotkey = nextSpec;
+				Logger.Log("Registered global hotkey: " + nextSpec);
+				if (notifyUi)
 				{
-					_hotkeyRetryTimer.Stop();
+					SendToPlugin("HOTKEY_RESULT OK " + nextSpec);
 				}
-				Logger.Log("Registered global hotkey: " + _hotkeySpec);
 				return;
 			}
 
 			Logger.Log("Hotkey registration failed: " + error);
-			if (_hotkeyRetryCount < 15)
+			if (allowRetry && _hotkeyRetryCount < 15)
 			{
+				_hotkeySpec = nextSpec;
+				_lastHotkeyError = error;
 				// During a restart the old helper can still hold the hotkey
 				// for a second or two. Retry before giving up.
 				_hotkeyRetryCount++;
@@ -639,7 +884,7 @@ namespace ZoteroTray
 						_hotkeyRetryTimer.Stop();
 						if (!string.IsNullOrEmpty(_hotkeySpec))
 						{
-							RegisterHotkey(_hotkeySpec);
+							RegisterHotkey(_hotkeySpec, true, true);
 						}
 					};
 				}
@@ -647,8 +892,42 @@ namespace ZoteroTray
 			}
 			else
 			{
-				ShowBalloon(L("全局热键不可用", "Global hotkey unavailable"),
-					L("无法注册 ", "Could not register ") + _hotkeySpec + "：" + error, ToolTipIcon.Warning);
+				if (!allowRetry && hadRegistered && !string.IsNullOrWhiteSpace(previousSpec)
+					&& !string.Equals(previousSpec, nextSpec, StringComparison.OrdinalIgnoreCase))
+				{
+					string rollbackError;
+					if (_hotkeyWindow.Register(previousSpec, out rollbackError))
+					{
+						_hotkeySpec = previousSpec;
+						_options.Hotkey = previousSpec;
+						_lastHotkeyError = "";
+						Logger.Log("Restored previous global hotkey after failure: " + previousSpec);
+					}
+					else
+					{
+						_hotkeySpec = "";
+						_options.Hotkey = "";
+						_lastHotkeyError = error;
+					}
+				}
+				else
+				{
+					_hotkeySpec = allowRetry ? nextSpec : "";
+					if (!allowRetry)
+					{
+						_options.Hotkey = "";
+					}
+					_lastHotkeyError = error;
+				}
+				if (notifyUi)
+				{
+					SendToPlugin("HOTKEY_RESULT ERR " + error);
+				}
+				if (allowRetry)
+				{
+					ShowBalloon(L("全局热键不可用", "Global hotkey unavailable"),
+						L("无法注册 ", "Could not register ") + nextSpec + "：" + error, ToolTipIcon.Warning);
+				}
 			}
 		}
 
@@ -657,15 +936,33 @@ namespace ZoteroTray
 			_pluginConnected = true;
 			_quitting = false;
 			Logger.Log("Plugin connected.");
+			_windows.DiscoverFallback();
+			bool autostartEnabled = IsAutostartEnabled();
+			if (autostartEnabled)
+			{
+				EnsureAutostartEntryFlag();
+			}
 			SendToPlugin("READY");
-			SendToPlugin("AUTOSTART_STATE " + (IsAutostartEnabled() ? "1" : "0"));
+			SendToPlugin("AUTOSTART_STATE " + (autostartEnabled ? "1" : "0"));
+			if (_hotkeyWindow.IsRegistered)
+			{
+				SendToPlugin("HOTKEY_RESULT OK " + _hotkeySpec);
+			}
+			else if (!string.IsNullOrEmpty(_lastHotkeyError) && (_hotkeyRetryTimer == null || !_hotkeyRetryTimer.Enabled))
+			{
+				SendToPlugin("HOTKEY_RESULT ERR " + _lastHotkeyError);
+			}
 			UpdateTrayText();
 
-			if (_options.AutoHide && !_autoHideDone)
+			if (_options.AutoHide && _launchedFromAutostart && !_autoHideDone)
 			{
 				_autoHideStarted = DateTime.UtcNow;
 				_autoHideTimer.Start();
-				Logger.Log("Auto-hide armed; waiting for main window handle.");
+				Logger.Log("Auto-hide armed for Windows autostart; waiting for main window handle.");
+			}
+			else if (_options.AutoHide && !_launchedFromAutostart)
+			{
+				Logger.Log("Auto-hide skipped: Zotero was launched manually (no Windows autostart marker).");
 			}
 		}
 
@@ -756,19 +1053,25 @@ namespace ZoteroTray
 					SendToPlugin("PONG");
 					break;
 				case "SHOW":
+					_windows.DiscoverFallback();
 					_windows.ShowAll();
 					UpdateTrayText();
+					SendToPlugin("WINDOW_SHOWN");
+					break;
+				case "SHOW_WINDOW":
+					_windows.ShowPreferences(argument);
 					break;
 				case "HIDE":
-					if (_windows.Count == 0)
-					{
-						_windows.DiscoverFallback();
-					}
+					_windows.DiscoverFallback();
 					_windows.HideAll();
 					UpdateTrayText();
 					break;
 				case "TOGGLE":
-					ToggleWindows();
+					ToggleWindows("toggle");
+					break;
+				case "DISCOVER":
+					_windows.DiscoverFallback();
+					UpdateTrayText();
 					break;
 				case "WINDOW_ADD":
 					_windows.AddHandle(argument);
@@ -782,10 +1085,27 @@ namespace ZoteroTray
 					_windows.Clear();
 					break;
 				case "SET_HOTKEY":
-					RegisterHotkey(argument);
+					if (string.Equals(argument ?? "", _hotkeySpec ?? "", StringComparison.OrdinalIgnoreCase))
+					{
+						if (_hotkeyWindow.IsRegistered || string.IsNullOrWhiteSpace(_hotkeySpec))
+						{
+							SendToPlugin("HOTKEY_RESULT OK " + (_hotkeySpec ?? ""));
+							break;
+						}
+						if (_hotkeyRetryTimer != null && _hotkeyRetryTimer.Enabled)
+						{
+							break;
+						}
+					}
+					_hotkeyRetryCount = 0;
+					RegisterHotkey(argument, false, true);
+					break;
+				case "SET_HOTKEY_NOW":
+					_hotkeyRetryCount = 0;
+					RegisterHotkey(argument, false, true);
 					break;
 				case "SET_LANG":
-					if (!string.IsNullOrEmpty(argument))
+					if (!string.IsNullOrEmpty(argument) && argument != _options.Lang)
 					{
 						_options.Lang = argument;
 						RebuildMenuText();
@@ -805,7 +1125,19 @@ namespace ZoteroTray
 					}
 					break;
 				case "SET_AUTOSTART":
-					SetAutostart(argument == "1");
+					if (!SetAutostart(argument == "1"))
+					{
+						SendToPlugin("AUTOSTART_STATE " + (IsAutostartEnabled() ? "1" : "0"));
+					}
+					break;
+				case "SET_AUTOHIDE":
+					_autoHidePreference = argument == "1";
+					break;
+				case "SYNC_STARTED":
+					ShowBalloon("Zotero", L("已开始同步 Zotero。", "Started syncing Zotero."), ToolTipIcon.Info);
+					break;
+				case "SYNC_FAILED":
+					ShowBalloon("Zotero", L("同步失败，请查看 Zotero 日志。", "Sync failed. Check the Zotero log."), ToolTipIcon.Warning);
 					break;
 				case "OPEN_LOGS":
 					OpenFolder(Logger.Dir);
@@ -845,6 +1177,12 @@ namespace ZoteroTray
 
 		private void RebuildMenuText()
 		{
+			Font oldFont = _menuFont;
+			_menu.Font = _menuFont = CreateUiFont();
+			if (oldFont != null)
+			{
+				oldFont.Dispose();
+			}
 			_restartItem.Text = L("重启 Zotero", "Restart Zotero");
 			_quitItem.Text = L("退出 Zotero", "Quit Zotero");
 			_syncItem.Text = L("立即同步", "Sync Now");
@@ -929,12 +1267,21 @@ namespace ZoteroTray
 		private void ToggleAutostart()
 		{
 			bool enabled = !IsAutostartEnabled();
-			SetAutostart(enabled);
+			if (!SetAutostart(enabled))
+			{
+				SendToPlugin("AUTOSTART_CHANGED " + (IsAutostartEnabled() ? "1" : "0"));
+				UpdateMenu();
+				return;
+			}
 			SendToPlugin("AUTOSTART_CHANGED " + (enabled ? "1" : "0"));
-			ShowBalloon(L("开机启动", "Start with Windows"),
-				enabled ? L("已设置为开机自动启动 Zotero。", "Zotero will start with Windows.")
-					: L("已取消开机自动启动。", "Zotero will no longer start with Windows."),
-				ToolTipIcon.Info);
+			string message = enabled ? L("已设置为开机自动启动 Zotero。", "Zotero will start with Windows.")
+				: L("已取消开机自动启动。", "Zotero will no longer start with Windows.");
+			if (enabled && !_autoHidePreference)
+			{
+				message += L("如需静默启动，可在设置中开启“开机自动启动时隐藏到托盘”。",
+					" For silent startup, enable ‘Hide to tray when started with Windows’ in Preferences.");
+			}
+			ShowBalloon(L("开机启动", "Start with Windows"), message, ToolTipIcon.Info);
 			UpdateMenu();
 		}
 
@@ -945,8 +1292,24 @@ namespace ZoteroTray
 				using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
 					@"Software\Microsoft\Windows\CurrentVersion\Run", false))
 				{
-					return key != null && key.GetValue("Zotero") != null;
+					if (key == null || key.GetValue("Zotero") == null)
+					{
+						return false;
+					}
 				}
+				using (RegistryKey approved = Registry.CurrentUser.OpenSubKey(
+					@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", false))
+				{
+					if (approved != null)
+					{
+						byte[] state = approved.GetValue("Zotero") as byte[];
+						if (state != null && state.Length > 0 && (state[0] & 1) == 1)
+						{
+							return false;
+						}
+					}
+				}
+				return true;
 			}
 			catch
 			{
@@ -954,7 +1317,7 @@ namespace ZoteroTray
 			}
 		}
 
-		private void SetAutostart(bool enabled)
+		private static void EnsureAutostartEntryFlag()
 		{
 			try
 			{
@@ -965,29 +1328,78 @@ namespace ZoteroTray
 					{
 						return;
 					}
+					string command = key.GetValue("Zotero", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+					if (string.IsNullOrWhiteSpace(command) || HasAutostartFlag(command))
+					{
+						return;
+					}
+					key.SetValue("Zotero", command + " " + AutostartFlag, key.GetValueKind("Zotero"));
+					Logger.Log("Migrated Zotero autostart entry to include the Windows autostart marker.");
+				}
+			}
+			catch (Exception ex)
+			{
+				Logger.Log("Could not migrate Zotero autostart entry: " + ex.Message);
+			}
+		}
+
+		private bool SetAutostart(bool enabled)
+		{
+			try
+			{
+				using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+					@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+				{
+					if (key == null)
+					{
+						ShowBalloon(L("设置失败", "Could not update"),
+							L("无法打开开机启动注册表项。", "Could not open the startup registry key."), ToolTipIcon.Error);
+						return false;
+					}
 					if (enabled)
 					{
-						if (string.IsNullOrEmpty(_options.ZoteroExe) || !File.Exists(_options.ZoteroExe))
+						string exe;
+						string arguments;
+						SplitCommandLine(_zoteroCommandLine, _options.ZoteroExe, out exe, out arguments);
+						if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
 						{
 							ShowBalloon(L("找不到 Zotero", "Zotero not found"),
 								L("无法确定 zotero.exe 的路径。", "Could not determine the zotero.exe path."),
 								ToolTipIcon.Error);
-							return;
+							return false;
 						}
-						key.SetValue("Zotero", "\"" + _options.ZoteroExe + "\"");
+						string command = "\"" + exe + "\" " + EnsureAutostartFlag(arguments);
+						key.SetValue("Zotero", command);
+						try
+						{
+							using (RegistryKey approved = Registry.CurrentUser.OpenSubKey(
+								@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", true))
+							{
+								if (approved != null)
+								{
+									approved.DeleteValue("Zotero", false);
+								}
+							}
+						}
+						catch
+						{
+						}
+						Logger.Log("Autostart enabled: " + command);
 					}
 					else
 					{
 						key.DeleteValue("Zotero", false);
+						Logger.Log("Autostart disabled.");
 					}
 				}
-				Logger.Log("Autostart set to " + enabled);
+				return true;
 			}
 			catch (Exception ex)
 			{
 				Logger.Log("Could not update autostart: " + ex.Message);
 				ShowBalloon(L("设置失败", "Could not update"),
 					L("写入开机启动项失败。", "Failed to write the startup entry."), ToolTipIcon.Error);
+				return false;
 			}
 		}
 
@@ -1013,13 +1425,104 @@ namespace ZoteroTray
 
 		private void ShowAbout()
 		{
-			string text = "Minimize Zotero To Tray " + _options.PluginVersion + Environment.NewLine
-				+ "Tray helper " + Assembly.GetExecutingAssembly().GetName().Version + Environment.NewLine
-				+ "Zotero PID: " + _options.ZoteroPid + Environment.NewLine
-				+ "Helper PID: " + Process.GetCurrentProcess().Id + Environment.NewLine
-				+ "Hotkey: " + (string.IsNullOrEmpty(_options.Hotkey) ? "-" : _options.Hotkey) + Environment.NewLine
-				+ "Log: " + Logger.Dir;
-			MessageBox.Show(text, "Minimize Zotero To Tray", MessageBoxButtons.OK, MessageBoxIcon.Information);
+			if (_aboutForm != null && !_aboutForm.IsDisposed)
+			{
+				_windows.BringToFront(_aboutForm.Handle);
+				return;
+			}
+
+			string text = string.Join(Environment.NewLine, new[]
+			{
+				"Minimize Zotero To Tray " + _options.PluginVersion,
+				L("托盘助手版本：", "Tray helper version: ") + Assembly.GetExecutingAssembly().GetName().Version.ToString(3),
+				L("Zotero 进程 ID：", "Zotero PID: ") + _options.ZoteroPid,
+				L("助手进程 ID：", "Helper PID: ") + _selfPid,
+				L("热键：", "Hotkey: ") + (_hotkeyWindow.IsRegistered ? _hotkeySpec : L("未启用", "Inactive")),
+				L("日志文件夹：", "Log folder: ") + Logger.Dir
+			});
+			bool highContrast = SystemInformation.HighContrast;
+			TrayColors colors = new TrayColors(!highContrast && TrayColors.IsDark(false));
+			Form form = new Form();
+			form.SuspendLayout();
+			form.Text = L("关于 Minimize Zotero To Tray", "About Minimize Zotero To Tray");
+			form.StartPosition = FormStartPosition.CenterScreen;
+			form.FormBorderStyle = FormBorderStyle.FixedDialog;
+			form.MaximizeBox = false;
+			form.ShowIcon = false;
+			form.ClientSize = new Size(460, 212);
+			form.Padding = new Padding(16);
+			form.Font = SystemFonts.MessageBoxFont;
+			form.BackColor = highContrast ? SystemColors.Window : colors.Surface;
+			form.ForeColor = highContrast ? SystemColors.WindowText : colors.Text;
+			_aboutForm = form;
+			form.FormClosed += delegate { _aboutForm = null; };
+			TextBox diagnostics = new TextBox
+			{
+				Text = text,
+				ReadOnly = true,
+				Multiline = true,
+				ScrollBars = ScrollBars.Vertical,
+				BorderStyle = BorderStyle.None,
+				Dock = DockStyle.Fill,
+				BackColor = form.BackColor,
+				ForeColor = form.ForeColor,
+				AccessibleName = L("诊断信息", "Diagnostics")
+			};
+			FlowLayoutPanel actions = new FlowLayoutPanel
+			{
+				AutoSize = true,
+				AutoSizeMode = AutoSizeMode.GrowAndShrink,
+				FlowDirection = FlowDirection.RightToLeft,
+				WrapContents = false,
+				Dock = DockStyle.Bottom
+			};
+			Button close = CreateAboutButton(L("关闭", "Close"), colors);
+			close.Click += delegate { form.Close(); };
+			Button copy = CreateAboutButton(L("复制诊断信息", "Copy Diagnostics"), colors);
+			copy.Click += delegate
+			{
+				try
+				{
+					Clipboard.SetText(text);
+					copy.Text = L("已复制", "Copied");
+				}
+				catch (Exception ex)
+				{
+					Logger.Log("Could not copy diagnostics: " + ex.Message);
+					ShowBalloon("Zotero", L("无法复制诊断信息。", "Could not copy diagnostics."), ToolTipIcon.Warning);
+				}
+			};
+			actions.Controls.Add(close);
+			actions.Controls.Add(copy);
+			form.Controls.Add(diagnostics);
+			form.Controls.Add(actions);
+			form.CancelButton = close;
+			form.AutoScaleDimensions = new SizeF(96f, 96f);
+			form.AutoScaleMode = AutoScaleMode.Dpi;
+			form.ResumeLayout(false);
+			form.PerformAutoScale();
+			form.ActiveControl = close;
+			int dark = colors.Dark ? 1 : 0;
+			if (NativeMethods.DwmSetWindowAttribute(form.Handle, 20, ref dark, sizeof(int)) != 0)
+			{
+				NativeMethods.DwmSetWindowAttribute(form.Handle, 19, ref dark, sizeof(int));
+			}
+			form.Show();
+			form.Activate();
+		}
+
+		private static Button CreateAboutButton(string text, TrayColors colors)
+		{
+			Button button = new Button { Text = text, AutoSize = true, MinimumSize = new Size(88, 28) };
+			if (colors.Dark)
+			{
+				button.FlatStyle = FlatStyle.Flat;
+				button.BackColor = colors.Hover;
+				button.ForeColor = colors.Text;
+				button.FlatAppearance.BorderColor = colors.Border;
+				button.FlatAppearance.MouseOverBackColor = colors.Border;
+			}
+			return button;
 		}
 
 		private void ShowBalloon(string title, string text, ToolTipIcon icon)
@@ -1122,9 +1625,8 @@ namespace ZoteroTray
 		{
 			// The plugin performs a normal quit and leaves the relaunch to us,
 			// because Zotero's eRestart drops command-line arguments such as
-			// -profile and -datadir. Reuse the exact command line we captured
-			// when this helper started.
-			Logger.Log("Relaunching Zotero with its original command line.");
+			// -profile and -datadir. Keep those arguments and clear the autostart marker.
+			Logger.Log("Relaunching Zotero with its original arguments and no autostart marker.");
 			Thread.Sleep(1000);
 			WaitForProfileUnlock();
 			Thread.Sleep(1500);
@@ -1246,42 +1748,168 @@ namespace ZoteroTray
 			Logger.Log("No new helper appeared within " + timeoutMs + "ms.");
 		}
 
-		private ProcessStartInfo BuildZoteroStartInfo()
+		private static void SplitCommandLine(string commandLine, string fallbackExe, out string exe, out string arguments)
 		{
-			string exe = _options.ZoteroExe;
-			string arguments = "";
-			string commandLine = _zoteroCommandLine;
-			if (!string.IsNullOrEmpty(commandLine))
+			exe = fallbackExe ?? "";
+			arguments = "";
+			if (string.IsNullOrWhiteSpace(commandLine))
 			{
-				if (commandLine[0] == '"')
+				return;
+			}
+			string trimmed = commandLine.Trim();
+			if (trimmed[0] == '"')
+			{
+				int end = trimmed.IndexOf('"', 1);
+				if (end > 1)
 				{
-					int end = commandLine.IndexOf('"', 1);
-					if (end > 1)
+					string candidate = trimmed.Substring(1, end - 1);
+					exe = File.Exists(candidate) || string.IsNullOrEmpty(fallbackExe) || !File.Exists(fallbackExe)
+						? candidate : fallbackExe;
+					arguments = trimmed.Substring(end + 1).Trim();
+					return;
+				}
+			}
+			else
+			{
+				if (!string.IsNullOrEmpty(fallbackExe)
+					&& trimmed.StartsWith(fallbackExe, StringComparison.OrdinalIgnoreCase)
+					&& (trimmed.Length == fallbackExe.Length || char.IsWhiteSpace(trimmed[fallbackExe.Length])))
+				{
+					exe = fallbackExe;
+					arguments = trimmed.Substring(fallbackExe.Length).Trim();
+					return;
+				}
+				if (File.Exists(trimmed))
+				{
+					exe = trimmed;
+					arguments = "";
+					return;
+				}
+				for (int i = 0; i < trimmed.Length; i++)
+				{
+					if (!char.IsWhiteSpace(trimmed[i]))
 					{
-						exe = commandLine.Substring(1, end - 1);
-						arguments = commandLine.Substring(end + 1).Trim();
+						continue;
 					}
+					string candidate = trimmed.Substring(0, i);
+					if (File.Exists(candidate))
+					{
+						exe = candidate;
+						arguments = trimmed.Substring(i + 1).Trim();
+						return;
+					}
+				}
+				// The executable may not be accessible, for example in an expandable Run value.
+				int separator = trimmed.IndexOfAny(new char[] { ' ', '\t' });
+				exe = separator < 0 ? trimmed : trimmed.Substring(0, separator);
+				arguments = separator < 0 ? "" : trimmed.Substring(separator + 1).Trim();
+				if (!string.IsNullOrEmpty(fallbackExe) && File.Exists(fallbackExe))
+				{
+					exe = fallbackExe;
+				}
+			}
+		}
+
+		private static bool HasAutostartFlag(string commandLine)
+		{
+			string exe;
+			string arguments;
+			SplitCommandLine(commandLine, null, out exe, out arguments);
+			bool hasFlag;
+			GetArgumentsWithoutAutostartFlag(arguments, out hasFlag);
+			return hasFlag;
+		}
+
+		private static string StripAutostartFlag(string arguments)
+		{
+			bool hasFlag;
+			List<string> remaining = GetArgumentsWithoutAutostartFlag(arguments, out hasFlag);
+			return hasFlag ? string.Join(" ", remaining) : (arguments ?? "").Trim(' ', '\t');
+		}
+
+		private static string EnsureAutostartFlag(string arguments)
+		{
+			string remaining = StripAutostartFlag(arguments);
+			return remaining.Length == 0 ? AutostartFlag : remaining + " " + AutostartFlag;
+		}
+
+		private static List<string> GetArgumentsWithoutAutostartFlag(string arguments, out bool hasFlag)
+		{
+			List<string> remaining = new List<string>();
+			hasFlag = false;
+			if (string.IsNullOrEmpty(arguments))
+			{
+				return remaining;
+			}
+
+			int index = 0;
+			while (index < arguments.Length)
+			{
+				if (arguments[index] == ' ' || arguments[index] == '\t')
+				{
+					index++;
+					continue;
+				}
+
+				int start = index;
+				bool inQuotes = false;
+				StringBuilder value = new StringBuilder();
+				while (index < arguments.Length && (inQuotes || (arguments[index] != ' ' && arguments[index] != '\t')))
+				{
+					int slashStart = index;
+					while (index < arguments.Length && arguments[index] == '\\')
+					{
+						index++;
+					}
+					int slashCount = index - slashStart;
+
+					// Windows treats pairs of backslashes before a quote as literal backslashes.
+					if (index < arguments.Length && arguments[index] == '"')
+					{
+						value.Append('\\', slashCount / 2);
+						index++;
+						if (slashCount % 2 != 0)
+						{
+							value.Append('"');
+						}
+						else if (inQuotes && index < arguments.Length && arguments[index] == '"')
+						{
+							value.Append('"');
+							index++;
+						}
+						else
+						{
+							inQuotes = !inQuotes;
+						}
+						continue;
+					}
+
+					value.Append('\\', slashCount);
+					if (index < arguments.Length && (inQuotes || (arguments[index] != ' ' && arguments[index] != '\t')))
+					{
+						value.Append(arguments[index++]);
+					}
+				}
+
+				if (string.Equals(value.ToString(), AutostartFlag, StringComparison.OrdinalIgnoreCase))
+				{
+					hasFlag = true;
 				}
 				else
 				{
-					int space = commandLine.IndexOf(' ');
-					if (space > 0)
-					{
-						exe = commandLine.Substring(0, space);
-						arguments = commandLine.Substring(space + 1).Trim();
-					}
-					else
-					{
-						exe = commandLine.Trim();
-					}
+					remaining.Add(arguments.Substring(start, index - start));
 				}
 			}
-			if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
-			{
-				exe = _options.ZoteroExe;
-			}
+			return remaining;
+		}
+
+		private ProcessStartInfo BuildZoteroStartInfo()
+		{
+			string exe;
+			string arguments;
+			SplitCommandLine(_zoteroCommandLine, _options.ZoteroExe, out exe, out arguments);
 			ProcessStartInfo psi = new ProcessStartInfo(exe);
-			psi.Arguments = arguments;
+			psi.Arguments = StripAutostartFlag(arguments);
 			psi.UseShellExecute = true;
 			try
 			{
@@ -1345,6 +1973,15 @@ namespace ZoteroTray
 				_pendingTimer.Stop();
 				_selfTestTimer.Stop();
 				_uiTimer.Stop();
+				if (_aboutForm != null && !_aboutForm.IsDisposed)
+				{
+					_aboutForm.Close();
+				}
+				if (_fgHook != IntPtr.Zero)
+				{
+					NativeMethods.UnhookWinEvent(_fgHook);
+					_fgHook = IntPtr.Zero;
+				}
 				if (_hotkeyWindow != null)
 				{
 					_hotkeyWindow.Dispose();
@@ -1358,6 +1995,11 @@ namespace ZoteroTray
 					_tray.Visible = false;
 					_tray.Dispose();
 					_tray = null;
+				}
+				if (_menu != null)
+				{
+					_menu.Dispose();
+					_menuFont.Dispose();
 				}
 			}
 			catch (Exception ex)
@@ -1375,12 +2017,116 @@ namespace ZoteroTray
 		}
 	}
 
+	internal sealed class TrayColors : ProfessionalColorTable
+	{
+		public readonly bool Dark;
+		public readonly Color Surface;
+		public readonly Color Text;
+		public readonly Color DisabledText;
+		public readonly Color Hover;
+		public readonly Color Border;
+
+		public TrayColors(bool dark)
+		{
+			Dark = dark;
+			Surface = dark ? Color.FromArgb(39, 39, 39) : Color.FromArgb(250, 250, 250);
+			Text = dark ? Color.FromArgb(245, 245, 245) : Color.FromArgb(28, 28, 28);
+			DisabledText = dark ? Color.FromArgb(155, 155, 155) : Color.FromArgb(113, 113, 113);
+			Hover = dark ? Color.FromArgb(58, 58, 58) : Color.FromArgb(235, 235, 235);
+			Border = dark ? Color.FromArgb(75, 75, 75) : Color.FromArgb(212, 212, 212);
+		}
+
+		public override Color ToolStripDropDownBackground { get { return Surface; } }
+		public override Color MenuBorder { get { return Border; } }
+
+		public static bool IsDark(bool systemMenu)
+		{
+			const string path = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+			string preferred = systemMenu ? "SystemUsesLightTheme" : "AppsUseLightTheme";
+			string fallback = systemMenu ? "AppsUseLightTheme" : "SystemUsesLightTheme";
+			try
+			{
+				object value = Registry.GetValue(path, preferred, null) ?? Registry.GetValue(path, fallback, 1);
+				return value is int && (int)value == 0;
+			}
+			catch (Exception)
+			{
+				return false;
+			}
+		}
+	}
+
+	internal sealed class TrayMenuRenderer : ToolStripProfessionalRenderer
+	{
+		public readonly TrayColors Colors;
+
+		public TrayMenuRenderer(TrayColors colors) : base(colors)
+		{
+			Colors = colors;
+			RoundedEdges = false;
+		}
+
+		protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+		{
+			// Keep the checkmark column on the same surface as the text.
+		}
+
+		protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+		{
+			if (e.Item.Selected && e.Item.Enabled)
+			{
+				int inset = Math.Max(2, e.Item.Height / 8);
+				using (Brush brush = new SolidBrush(Colors.Hover))
+				{
+					e.Graphics.FillRectangle(brush, inset, 0, e.Item.Width - inset * 2, e.Item.Height);
+				}
+			}
+		}
+
+		protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+		{
+			e.TextColor = e.Item.Enabled ? Colors.Text : Colors.DisabledText;
+			base.OnRenderItemText(e);
+		}
+
+		protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+		{
+			int inset = Math.Max(8, e.Item.Height);
+			using (Pen pen = new Pen(Colors.Border))
+			{
+				e.Graphics.DrawLine(pen, inset, e.Item.Height / 2, e.Item.Width - inset, e.Item.Height / 2);
+			}
+		}
+
+		protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+		{
+			Rectangle mark = e.ImageRectangle;
+			float x = mark.Left + mark.Width / 2f;
+			float y = e.Item.Height / 2f;
+			float size = mark.Width / 4f;
+			System.Drawing.Drawing2D.SmoothingMode smoothing = e.Graphics.SmoothingMode;
+			e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+			using (Pen pen = new Pen(e.Item.Enabled ? Colors.Text : Colors.DisabledText, Math.Max(1.5f, size / 3f)))
+			{
+				pen.StartCap = pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+				pen.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+				e.Graphics.DrawLines(pen, new[]
+				{
+					new PointF(x - size, y), new PointF(x - size / 3f, y + size / 1.5f), new PointF(x + size, y - size / 1.5f)
+				});
+			}
+			e.Graphics.SmoothingMode = smoothing;
+		}
+	}
+
 	internal sealed class WindowManager
 	{
 		private readonly int _pid;
 		private readonly List<IntPtr> _handles = new List<IntPtr>();
 		private readonly Dictionary<IntPtr, bool> _maximized = new Dictionary<IntPtr, bool>();
 		private readonly object _sync = new object();
+		private IntPtr _lastActiveMainWindow;
+		private IntPtr _preferencesWindow;
 
 		public WindowManager(int pid)
 		{
@@ -1433,6 +2179,10 @@ namespace ZoteroTray
 			{
 				_handles.Remove(hwnd);
 				_maximized.Remove(hwnd);
+				if (_lastActiveMainWindow == hwnd)
+				{
+					_lastActiveMainWindow = IntPtr.Zero;
+				}
 			}
 		}
 
@@ -1442,6 +2192,7 @@ namespace ZoteroTray
 			{
 				_handles.Clear();
 				_maximized.Clear();
+				_lastActiveMainWindow = IntPtr.Zero;
 			}
 		}
 
@@ -1451,8 +2202,23 @@ namespace ZoteroTray
 			{
 				if (!Util.IsValidHwnd(_handles[i]))
 				{
+					if (_lastActiveMainWindow == _handles[i])
+					{
+						_lastActiveMainWindow = IntPtr.Zero;
+					}
 					_maximized.Remove(_handles[i]);
 					_handles.RemoveAt(i);
+				}
+			}
+		}
+
+		public void RememberForeground(IntPtr hwnd)
+		{
+			lock (_sync)
+			{
+				if (_handles.Contains(hwnd))
+				{
+					_lastActiveMainWindow = hwnd;
 				}
 			}
 		}
@@ -1473,15 +2239,59 @@ namespace ZoteroTray
 			}
 		}
 
-		public bool IsForeground()
+		public static bool IsTrayOrShellWindow(IntPtr hwnd, uint helperPid)
+		{
+			if (hwnd == IntPtr.Zero)
+			{
+				return true;
+			}
+			uint pid;
+			NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+			if (helperPid != 0 && pid == helperPid)
+			{
+				return true;
+			}
+			StringBuilder className = new StringBuilder(256);
+			NativeMethods.GetClassName(hwnd, className, className.Capacity);
+			switch (className.ToString())
+			{
+				case "Shell_TrayWnd":
+				case "Shell_SecondaryTrayWnd":
+				case "NotifyIconOverflowWindow":
+				case "TopLevelWindowForOverflowXamlIsland":
+				case "TaskListThumbnailWnd":
+				case "TrayNotifyWnd":
+				case "Windows.UI.Core.CoreWindow":
+				case "Xaml_WindowedPopupClass":
+				case "XamlExplorerHostWindow":
+				case "#32768":
+					return true;
+			}
+			return false;
+		}
+
+		public bool IsForeground(IntPtr lastNonTrayForeground, uint helperPid)
 		{
 			IntPtr foreground = NativeMethods.GetForegroundWindow();
+			IntPtr effective = IsTrayOrShellWindow(foreground, helperPid)
+				? lastNonTrayForeground
+				: foreground;
+			if (effective == IntPtr.Zero || !Util.IsValidHwnd(effective))
+			{
+				return false;
+			}
+			uint fgPid;
+			NativeMethods.GetWindowThreadProcessId(effective, out fgPid);
+			if (fgPid != (uint)_pid)
+			{
+				return false;
+			}
 			lock (_sync)
 			{
 				PruneInvalid();
 				foreach (IntPtr hwnd in _handles)
 				{
-					if (hwnd == foreground && NativeMethods.IsWindowVisible(hwnd))
+					if (NativeMethods.IsWindowVisible(hwnd) && !NativeMethods.IsIconic(hwnd))
 					{
 						return true;
 					}
@@ -1490,18 +2300,40 @@ namespace ZoteroTray
 			return false;
 		}
 
+		public bool AllVisibleAreIconic()
+		{
+			lock (_sync)
+			{
+				PruneInvalid();
+				bool anyVisible = false;
+				foreach (IntPtr hwnd in _handles)
+				{
+					if (NativeMethods.IsWindowVisible(hwnd))
+					{
+						anyVisible = true;
+						if (!NativeMethods.IsIconic(hwnd))
+						{
+							return false;
+						}
+					}
+				}
+				return anyVisible;
+			}
+		}
+
 		public void HideAll()
 		{
 			lock (_sync)
 			{
 				PruneInvalid();
+				RememberForeground(NativeMethods.GetForegroundWindow());
 				foreach (IntPtr hwnd in _handles)
 				{
 					if (!NativeMethods.IsWindowVisible(hwnd))
 					{
 						continue;
 					}
-					_maximized[hwnd] = NativeMethods.IsZoomed(hwnd);
+					_maximized[hwnd] = NativeMethods.IsZoomed(hwnd) || RestoresMaximized(hwnd);
 					NativeMethods.ShowWindow(hwnd, NativeMethods.SW_HIDE);
 					Logger.Log("Hid window " + hwnd.ToString("X") + " (maximized=" + _maximized[hwnd] + ")");
 				}
@@ -1510,42 +2342,80 @@ namespace ZoteroTray
 
 		public void ShowAll()
 		{
-			IntPtr target = IntPtr.Zero;
+			IntPtr target;
 			lock (_sync)
 			{
 				PruneInvalid();
+				if (_handles.Count == 0)
+				{
+					return;
+				}
+				target = _lastActiveMainWindow != IntPtr.Zero ? _lastActiveMainWindow : _handles[_handles.Count - 1];
 				foreach (IntPtr hwnd in _handles)
 				{
-					bool maximized;
-					_maximized.TryGetValue(hwnd, out maximized);
-					int command;
-					if (NativeMethods.IsIconic(hwnd))
+					if (hwnd != target)
 					{
-						command = NativeMethods.SW_RESTORE;
+						RestoreWindow(hwnd, NativeMethods.SW_SHOWNOACTIVATE);
 					}
-					else if (maximized)
-					{
-						command = NativeMethods.SW_MAXIMIZE;
-					}
-					else
-					{
-						command = NativeMethods.SW_RESTORE;
-					}
-					NativeMethods.ShowWindow(hwnd, command);
-					target = hwnd;
-					Logger.Log("Showed window " + hwnd.ToString("X") + " (state=" + command + ")");
 				}
 			}
-			if (target != IntPtr.Zero)
-			{
-				BringToFront(target);
-			}
+			BringToFront(target);
 		}
 
-		public void Toggle(string clickMode)
+		private static bool RestoresMaximized(IntPtr hwnd)
+		{
+			if (!NativeMethods.IsIconic(hwnd))
+			{
+				return false;
+			}
+			NativeMethods.WINDOWPLACEMENT placement = new NativeMethods.WINDOWPLACEMENT();
+			placement.Length = Marshal.SizeOf(typeof(NativeMethods.WINDOWPLACEMENT));
+			return NativeMethods.GetWindowPlacement(hwnd, ref placement)
+				&& (placement.Flags & NativeMethods.WPF_RESTORETOMAXIMIZED) != 0;
+		}
+
+		private void RestoreWindow(IntPtr hwnd, int normalCommand)
+		{
+			bool visible = NativeMethods.IsWindowVisible(hwnd);
+			if (visible && !NativeMethods.IsIconic(hwnd))
+			{
+				return;
+			}
+			bool maximized;
+			if (!_maximized.TryGetValue(hwnd, out maximized))
+			{
+				maximized = RestoresMaximized(hwnd);
+			}
+			_maximized.Remove(hwnd);
+			int command = maximized ? NativeMethods.SW_MAXIMIZE : normalCommand;
+			NativeMethods.ShowWindow(hwnd, command);
+			Logger.Log("Showed window " + hwnd.ToString("X") + " (state=" + command + ")");
+		}
+
+		public void ShowPreferences(string value)
+		{
+			long raw;
+			if (!long.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out raw)
+				|| raw <= 0 || (IntPtr.Size == 4 && raw > Int32.MaxValue))
+			{
+				return;
+			}
+			IntPtr hwnd = new IntPtr(raw);
+			uint pid;
+			NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+			if (pid != (uint)_pid)
+			{
+				return;
+			}
+			RemoveHandle(value);
+			_preferencesWindow = hwnd;
+			BringToFront(hwnd);
+		}
+
+		public void Toggle(string clickMode, IntPtr lastNonTrayForeground, uint helperPid)
 		{
 			bool anyVisible = AnyVisible();
-			if (!anyVisible)
+			if (!anyVisible || AllVisibleAreIconic())
 			{
 				ShowAll();
 				return;
@@ -1555,7 +2425,7 @@ namespace ZoteroTray
 				BringToFront(FindBestWindow());
 				return;
 			}
-			if (IsForeground())
+			if (IsForeground(lastNonTrayForeground, helperPid))
 			{
 				HideAll();
 			}
@@ -1597,6 +2467,10 @@ namespace ZoteroTray
 			}
 			try
 			{
+				lock (_sync)
+				{
+					RestoreWindow(hwnd, NativeMethods.SW_RESTORE);
+				}
 				IntPtr foreground = NativeMethods.GetForegroundWindow();
 				uint foregroundPid;
 				uint foregroundThread = NativeMethods.GetWindowThreadProcessId(foreground, out foregroundPid);
@@ -1606,7 +2480,6 @@ namespace ZoteroTray
 				{
 					attached = NativeMethods.AttachThreadInput(currentThread, foregroundThread, true);
 				}
-				NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
 				NativeMethods.SetForegroundWindow(hwnd);
 				if (attached)
 				{
@@ -1622,19 +2495,22 @@ namespace ZoteroTray
 
 		public void DiscoverFallback()
 		{
+			if (!Util.IsValidHwnd(_preferencesWindow))
+			{
+				_preferencesWindow = IntPtr.Zero;
+			}
 			List<IntPtr> found = new List<IntPtr>();
 			NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
 			{
+				if (hwnd == _preferencesWindow)
+				{
+					return true;
+				}
 				uint pid;
 				NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
 				if (pid != (uint)_pid)
 				{
 					return true;
-				}
-				if (!NativeMethods.IsWindowVisible(hwnd) && !NativeMethods.IsIconic(hwnd))
-				{
-					// Hidden windows can still be the main window, so don't reject
-					// them solely for being hidden. Reject zero-size tool windows.
 				}
 				StringBuilder className = new StringBuilder(256);
 				NativeMethods.GetClassName(hwnd, className, className.Capacity);
@@ -1647,15 +2523,33 @@ namespace ZoteroTray
 				{
 					return true;
 				}
+				if (NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) != IntPtr.Zero)
+				{
+					return true;
+				}
+				bool isVisible = NativeMethods.IsWindowVisible(hwnd);
+				bool isIconic = NativeMethods.IsIconic(hwnd);
+				if (!isIconic)
+				{
+					NativeMethods.RECT rect;
+					if (NativeMethods.GetWindowRect(hwnd, out rect))
+					{
+						if ((rect.Right - rect.Left) < 100 || (rect.Bottom - rect.Top) < 100)
+						{
+							return true;
+						}
+					}
+				}
 				string title = GetTitle(hwnd);
 				if (string.IsNullOrEmpty(title))
 				{
 					return true;
 				}
-				string lower = title.ToLowerInvariant();
-				if (lower.Contains("preferences") || lower.Contains("about") || lower.Contains("update")
-					|| title.Contains("设置") || title.Contains("首选项") || title.Contains("关于")
-					|| title.Contains("更新"))
+				if (!isVisible && !isIconic && !IsZoteroMainTitle(title))
+				{
+					return true;
+				}
+				if (IsAuxiliaryWindowTitle(title))
 				{
 					return true;
 				}
@@ -1665,6 +2559,7 @@ namespace ZoteroTray
 
 			lock (_sync)
 			{
+				PruneInvalid();
 				foreach (IntPtr hwnd in found)
 				{
 					if (!_handles.Contains(hwnd))
@@ -1674,6 +2569,36 @@ namespace ZoteroTray
 					}
 				}
 			}
+		}
+
+		private static bool IsZoteroMainTitle(string title)
+		{
+			return title.Equals("Zotero", StringComparison.OrdinalIgnoreCase)
+				|| title.EndsWith(" - Zotero", StringComparison.OrdinalIgnoreCase)
+				|| title.EndsWith(" — Zotero", StringComparison.OrdinalIgnoreCase);
+		}
+
+		private static bool IsAuxiliaryWindowTitle(string title)
+		{
+			if (IsZoteroMainTitle(title))
+			{
+				return false;
+			}
+			string lower = title.ToLowerInvariant();
+			return lower.Contains("preferences")
+				|| lower.Contains("settings")
+				|| lower.Contains("about")
+				|| lower.Contains("update")
+				|| lower.Contains("add-ons")
+				|| lower.Contains("addons")
+				|| lower.Contains("error console")
+				|| lower.Contains("hidden window")
+				|| title.Contains("设置")
+				|| title.Contains("首选项")
+				|| title.Contains("关于")
+				|| title.Contains("更新")
+				|| title.Contains("附加组件")
+				|| title.Contains("错误控制台");
 		}
 
 		private static string GetTitle(IntPtr hwnd)
@@ -1722,6 +2647,7 @@ namespace ZoteroTray
 			try
 			{
 				Directory.CreateDirectory(_options.IpcDir);
+				PruneStaleInfoFiles();
 				_listener = new TcpListener(IPAddress.Loopback, 0);
 				_listener.Start(4);
 				_running = true;
@@ -1735,6 +2661,53 @@ namespace ZoteroTray
 			catch (Exception ex)
 			{
 				Logger.Log("Could not start IPC server: " + ex);
+			}
+		}
+
+		private void PruneStaleInfoFiles()
+		{
+			try
+			{
+				foreach (string file in Directory.EnumerateFiles(_options.IpcDir, "*.json"))
+				{
+					if (string.Equals(file, InfoFile, StringComparison.OrdinalIgnoreCase))
+					{
+						continue;
+					}
+					try
+					{
+						Match match = Regex.Match(File.ReadAllText(file), @"(?:\{|,)\s*""zoteroPid""\s*:\s*(\d+)\s*[,}]");
+						int pid;
+						if (!int.TryParse(match.Groups[1].Value, out pid) || pid <= 0 || pid == _options.ZoteroPid)
+						{
+							continue;
+						}
+						bool running;
+						try
+						{
+							using (Process process = Process.GetProcessById(pid))
+							{
+								running = !process.HasExited;
+							}
+						}
+						catch (ArgumentException)
+						{
+							running = false;
+						}
+						if (!running)
+						{
+							File.Delete(file);
+						}
+					}
+					catch (Exception ex)
+					{
+						Logger.Log("Could not prune IPC file " + file + ": " + ex.Message);
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Logger.Log("Could not list stale IPC files: " + ex.Message);
 			}
 		}
 
@@ -1752,6 +2725,7 @@ namespace ZoteroTray
 					+ "\"token\":\"" + _token + "\","
 					+ "\"helperPid\":" + Process.GetCurrentProcess().Id + ","
 					+ "\"zoteroPid\":" + _options.ZoteroPid + ","
+					+ "\"protocol\":2,"
 					+ "\"version\":\"" + EscapeJson(Assembly.GetExecutingAssembly().GetName().Version.ToString()) + "\","
 					+ "\"pluginVersion\":\"" + EscapeJson(_options.PluginVersion) + "\","
 					+ "\"started\":" + DateTimeOffset.UtcNow.ToUnixTimeSeconds()
@@ -1853,7 +2827,19 @@ namespace ZoteroTray
 					{
 						continue;
 					}
-					if (CommandReceived != null)
+					// Sample Shift on the socket thread before queuing other UI work.
+					if (string.Equals(line, "CHECK_SHIFT", StringComparison.OrdinalIgnoreCase))
+					{
+						bool down = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+						lock (_clientLock)
+						{
+							if (_client == client)
+							{
+								Send("SHIFT_STATE " + (down ? "1" : "0"));
+							}
+						}
+					}
+					else if (CommandReceived != null)
 					{
 						CommandReceived(line);
 					}
@@ -1983,6 +2969,11 @@ namespace ZoteroTray
 
 		public event Action HotkeyPressed;
 
+		public bool IsRegistered
+		{
+			get { return _registered; }
+		}
+
 		public HotkeyWindow()
 		{
 			CreateParams cp = new CreateParams();
@@ -1993,13 +2984,13 @@ namespace ZoteroTray
 		public bool Register(string spec, out string error)
 		{
 			error = "";
-			Unregister();
 			uint modifiers;
 			uint virtualKey;
 			if (!TryParse(spec, out modifiers, out virtualKey, out error))
 			{
 				return false;
 			}
+			Unregister();
 			if (!NativeMethods.RegisterHotKey(Handle, HotkeyId, modifiers | NativeMethods.MOD_NOREPEAT, virtualKey))
 			{
 				error = "the combination is already used by another application";
@@ -2156,16 +3147,24 @@ namespace ZoteroTray
 		public const int SW_HIDE = 0;
 		public const int SW_RESTORE = 9;
 		public const int SW_MAXIMIZE = 3;
+		public const int SW_SHOWNOACTIVATE = 4;
 		public const int SW_MINIMIZE = 6;
+		public const int WPF_RESTORETOMAXIMIZED = 0x0002;
+		public const int VK_SHIFT = 0x10;
 		public const int GWL_EXSTYLE = -20;
 		public const int WS_EX_TOOLWINDOW = 0x00000080;
+		public const uint GW_OWNER = 4;
 		public const uint MOD_ALT = 0x0001;
 		public const uint MOD_CONTROL = 0x0002;
 		public const uint MOD_SHIFT = 0x0004;
 		public const uint MOD_WIN = 0x0008;
 		public const uint MOD_NOREPEAT = 0x4000;
+		public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+		public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
 
 		public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+		public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+			int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
 		[DllImport("user32.dll")]
 		public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -2189,10 +3188,28 @@ namespace ZoteroTray
 		public static extern bool IsZoomed(IntPtr hWnd);
 
 		[DllImport("user32.dll")]
+		public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT placement);
+
+		[DllImport("user32.dll")]
+		public static extern short GetAsyncKeyState(int virtualKey);
+
+		[DllImport("user32.dll")]
+		public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+		[DllImport("user32.dll")]
+		public static extern bool SetProcessDPIAware();
+
+		[DllImport("dwmapi.dll")]
+		public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attribute, ref int value, int valueSize);
+
+		[DllImport("user32.dll")]
 		public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
 		[DllImport("user32.dll")]
 		public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+		[DllImport("user32.dll")]
+		public static extern bool AllowSetForegroundWindow(uint processId);
 
 		[DllImport("user32.dll")]
 		public static extern IntPtr GetForegroundWindow();
@@ -2217,5 +3234,38 @@ namespace ZoteroTray
 
 		[DllImport("user32.dll")]
 		public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+		[DllImport("user32.dll")]
+		public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+		[DllImport("user32.dll")]
+		public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+		[StructLayout(LayoutKind.Sequential)]
+		public struct RECT
+		{
+			public int Left;
+			public int Top;
+			public int Right;
+			public int Bottom;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		public struct WINDOWPLACEMENT
+		{
+			public int Length;
+			public int Flags;
+			public int ShowCmd;
+			public Point MinPosition;
+			public Point MaxPosition;
+			public RECT NormalPosition;
+		}
+
+		[DllImport("user32.dll")]
+		public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+			WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+		[DllImport("user32.dll")]
+		public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 	}
 }
