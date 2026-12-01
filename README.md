@@ -49,10 +49,38 @@ Minimize Zotero To Tray 的 2.0.2 修复分支，针对 Zotero 10 / Windows 11 �
 
 ## 安装
 
-1. 下载/构建 `minimize-zotero-to-tray-2.0.2.xpi`。
-2. Zotero → 工具 → 插件 → 齿轮 → 从文件安装。
-3. 选择 XPI，安装后重启 Zotero。
-4. 右键托盘图标，应能看到“重启 Zotero / 退出 Zotero”。
+本仓库只保存源码，不提交预编译的 `.exe` 和 `.xpi` 产物。你可以通过以下任一方式获取并安装 `minimize-zotero-to-tray-2.0.2.xpi`：
+
+### 方式一：从源码构建并安装（推荐）
+
+仅需 Windows 10/11 系统自带的 `.NET Framework 4.x`（使用内置 `csc.exe`，**无需安装 Visual Studio 或 .NET SDK**）。
+
+1. 克隆仓库并执行构建脚本：
+
+```powershell
+git clone https://github.com/Awaksy/Minimize-Zotero-To-Tray-fix.git
+cd Minimize-Zotero-To-Tray-fix
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+脚本会自动调用 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 编译 `helper/ZoteroTrayHelper.cs`，并把 `addon/` 打包为仓库根目录下的 `minimize-zotero-to-tray-2.0.2.xpi`。
+
+2. 在 Zotero 中安装：打开 Zotero → **工具 → 插件 → 右上角齿轮 → 从文件安装…**，选择刚生成的 `minimize-zotero-to-tray-2.0.2.xpi`。
+3. 按提示重启 Zotero，右键任务栏托盘图标，应能看到「重启 Zotero / 退出 Zotero」。
+
+### 方式二：让 AI Agent 帮你构建并安装
+
+如果你使用 Claude Code、Codex、Antigravity、Cursor 等 AI 编程助手，可以直接把这段提示词发给它：
+
+```text
+帮我安装 https://github.com/Awaksy/Minimize-Zotero-To-Tray-fix ：
+1. 把仓库克隆到本地目录，并运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1` 编译打包出 `minimize-zotero-to-tray-2.0.2.xpi`。
+2. 构建完成后告诉我 `.xpi` 的完整路径并打开所在文件夹，引导我在 Zotero（工具 → 插件 → 齿轮 → 从文件安装）中完成安装与验证。
+```
+
+### 方式三：从 GitHub Releases 下载现成 XPI
+
+如果 [GitHub Releases](https://github.com/Awaksy/Minimize-Zotero-To-Tray-fix/releases) 页面已上传对应版本的 `minimize-zotero-to-tray-2.0.2.xpi`，也可以直接下载后在 Zotero 里「从文件安装」，无需本地构建。
 
 > 2.0 使用与旧版相同的插件 ID，会直接升级 1.1.5；不需要先卸载。
 > `manifest.json` 里的 `update_url` 指向 `https://updates.invalid/...`，这样 Zotero 能正常注册侧载插件，但不会自动更新回旧版 1.1.5。
@@ -76,19 +104,6 @@ Zotero → 编辑 → 设置 → 托盘（插件注册的页面）：
 - 全局热键录制 / 清除 / 恢复默认（即时反馈热键占用冲突）
 - 托盘菜单项开关（立即同步、按标识符添加、打开数据文件夹）
 - 诊断：助手连接状态、PID、版本；重启托盘助手、打开日志/数据文件夹
-
-## 构建
-
-需要 Windows + .NET Framework 4.x（系统自带 `csc.exe` 即可，不需要安装 SDK）。
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
-```
-
-脚本会：
-
-1. 用 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 编译 `helper/ZoteroTrayHelper.cs`；
-2. 把 `addon/` 打包成 `minimize-zotero-to-tray-2.0.2.xpi`。
 
 ## 架构
 
