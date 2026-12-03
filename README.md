@@ -8,7 +8,7 @@
 
 托盘右键菜单：
 
-![托盘菜单](docs/tray-menu-2.0.1.png)
+![托盘菜单](docs/tray-menu-2.0.2.png)
 
 「退出 Zotero」位于「关于」下面，是菜单最后一项；中间有分隔线，与「重启 Zotero」分开。
 
@@ -166,7 +166,7 @@ addon/
   content/icons/tray-pane.svg  偏好页侧栏单色 SVG 图标
 docs/
   preferences.png              偏好页截图
-  tray-menu-2.0.1.png          托盘右键菜单截图
+  tray-menu-2.0.2.png          托盘右键菜单截图
 helper/
   ZoteroTrayHelper.cs          C# 托盘助手源码（高 DPI、Win11 浅/深色自适应菜单）
 scripts/
