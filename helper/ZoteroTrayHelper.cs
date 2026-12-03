@@ -22,10 +22,10 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -83,9 +83,17 @@ namespace ZoteroTray
 
 			try
 			{
-				using (TrayContext context = new TrayContext(options, mutex))
+				try
 				{
-					Application.Run(context);
+					using (TrayContext context = new TrayContext(options))
+					{
+						Application.Run(context);
+					}
+				}
+				finally
+				{
+					mutex.ReleaseMutex();
+					mutex.Close();
 				}
 			}
 			catch (Exception ex)
@@ -271,7 +279,10 @@ namespace ZoteroTray
 			{
 				try
 				{
-					o.ZoteroExe = Process.GetProcessById(o.ZoteroPid).MainModule.FileName;
+					using (Process process = Process.GetProcessById(o.ZoteroPid))
+					{
+						o.ZoteroExe = process.MainModule.FileName;
+					}
 				}
 				catch
 				{
@@ -342,6 +353,7 @@ namespace ZoteroTray
 	internal static class Logger
 	{
 		private static readonly object Sync = new object();
+		private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
 		private static string _file;
 		public static string Dir = "";
 
@@ -355,7 +367,6 @@ namespace ZoteroTray
 				RotateIfNeeded();
 				Log("=== Zotero Tray Helper starting (helper pid " + Process.GetCurrentProcess().Id + ", zotero pid " + pid + ") ===");
 				Log("Helper version: " + Assembly.GetExecutingAssembly().GetName().Version);
-				PruneOldLogs(dir);
 			}
 			catch
 			{
@@ -363,11 +374,11 @@ namespace ZoteroTray
 			}
 		}
 
-		private static void PruneOldLogs(string dir)
+		public static void PruneOldLogs()
 		{
 			try
 			{
-				FileInfo[] logs = new DirectoryInfo(dir).GetFiles("helper-*.log");
+				FileInfo[] logs = new DirectoryInfo(Dir).GetFiles("helper-*.log");
 				Array.Sort(logs, (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
 				for (int i = 10; i < logs.Length; i++)
 				{
@@ -423,7 +434,7 @@ namespace ZoteroTray
 					File.AppendAllText(_file,
 						DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
 						+ "  " + message + Environment.NewLine,
-						new UTF8Encoding(false));
+						Utf8);
 				}
 				catch
 				{
@@ -437,19 +448,19 @@ namespace ZoteroTray
 		private const string AutostartFlag = "-zotero-tray-autostart";
 
 		private readonly Options _options;
-		private readonly Mutex _mutex;
 		private readonly bool _launchedFromAutostart;
 		private readonly WindowManager _windows;
 		private readonly IpcServer _ipc;
 		private readonly HotkeyWindow _hotkeyWindow;
 		private readonly Queue<Action> _uiQueue = new Queue<Action>();
 		private readonly object _uiQueueLock = new object();
-		private readonly WinTimer _uiTimer;
+		private int _drainPosted;
 		private readonly WinTimer _autoHideTimer;
 		private readonly WinTimer _pendingTimer;
 		private readonly WinTimer _selfTestTimer;
 
 		private NotifyIcon _tray;
+		private Icon _trayIcon;
 		private ContextMenuStrip _menu;
 		private Font _menuFont;
 		private Form _aboutForm;
@@ -473,6 +484,7 @@ namespace ZoteroTray
 		private bool _restartRequested;
 		private readonly string _zoteroCommandLine;
 		private WinTimer _hotkeyRetryTimer;
+		private WinTimer _disconnectSafetyTimer;
 		private int _hotkeyRetryCount;
 		private string _hotkeySpec = "";
 		private string _lastHotkeyError = "";
@@ -486,13 +498,15 @@ namespace ZoteroTray
 		private IntPtr _lastNonTrayForeground = IntPtr.Zero;
 		private readonly uint _selfPid = (uint)Process.GetCurrentProcess().Id;
 
-		public TrayContext(Options options, Mutex mutex)
+		public TrayContext(Options options)
 		{
 			_options = options;
 			_autoHidePreference = options.AutoHide;
-			_mutex = mutex;
 			_windows = new WindowManager(options.ZoteroPid);
-			_ipc = new IpcServer(options, this);
+			_hotkeyWindow = new HotkeyWindow();
+			_hotkeyWindow.DrainRequested += DrainUiQueue;
+			_hotkeyWindow.HotkeyPressed += delegate { Post(delegate { ToggleWindows("toggle"); }); };
+			_ipc = new IpcServer(options);
 
 			CaptureForegroundIfApp(NativeMethods.GetForegroundWindow());
 			_fgHookProc = new NativeMethods.WinEventDelegate(OnForegroundWinEvent);
@@ -512,13 +526,8 @@ namespace ZoteroTray
 				Logger.Log("Could not install foreground hook: " + ex.Message);
 			}
 
-			_uiTimer = new WinTimer();
-			_uiTimer.Interval = 40;
-			_uiTimer.Tick += delegate { DrainUiQueue(); };
-			_uiTimer.Start();
-
 			_autoHideTimer = new WinTimer();
-			_autoHideTimer.Interval = 150;
+			_autoHideTimer.Interval = 50;
 			_autoHideTimer.Tick += delegate { AutoHideTick(); };
 
 			_pendingTimer = new WinTimer();
@@ -538,11 +547,6 @@ namespace ZoteroTray
 				_selfTestTimer.Start();
 			}
 
-			CreateTray();
-			_hotkeyWindow = new HotkeyWindow();
-			_hotkeyWindow.HotkeyPressed += delegate { Post(delegate { ToggleWindows("toggle"); }); };
-			RegisterHotkey(options.Hotkey, true, false);
-
 			_ipc.PluginConnected += delegate { Post(OnPluginConnected); };
 			_ipc.PluginDisconnected += delegate { Post(OnPluginDisconnected); };
 			_ipc.CommandReceived += delegate(string line) { Post(delegate { HandleIpcCommand(line); }); };
@@ -551,10 +555,21 @@ namespace ZoteroTray
 			Logger.Log("Zotero command line: " + (string.IsNullOrEmpty(_zoteroCommandLine) ? "(unavailable)" : _zoteroCommandLine));
 			_ipc.Start();
 
-			Thread watcher = new Thread(WatchParentProcess);
-			watcher.IsBackground = true;
-			watcher.Name = "Zotero parent watcher";
-			watcher.Start();
+			try
+			{
+				CreateTray();
+				RegisterHotkey(options.Hotkey, true, false);
+
+				Thread watcher = new Thread(WatchParentProcess);
+				watcher.IsBackground = true;
+				watcher.Name = "Zotero parent watcher";
+				watcher.Start();
+			}
+			catch
+			{
+				DisposeResources();
+				throw;
+			}
 
 			Logger.Log("Tray helper ready. Hotkey='" + options.Hotkey + "', autohide=" + options.AutoHide
 				+ ", click=" + options.ClickMode + ", lang=" + options.Lang);
@@ -641,7 +656,7 @@ namespace ZoteroTray
 			ApplyMenuTheme();
 
 			_tray = new NotifyIcon();
-			_tray.Icon = LoadTrayIcon();
+			_tray.Icon = _trayIcon = LoadTrayIcon();
 			_tray.Text = "Zotero";
 			_tray.ContextMenuStrip = _menu;
 			_tray.Visible = true;
@@ -703,7 +718,7 @@ namespace ZoteroTray
 			{
 				Logger.Log("Could not load embedded icon: " + ex.Message);
 			}
-			return SystemIcons.Application;
+			return (Icon)SystemIcons.Application.Clone();
 		}
 
 		private void UpdateMenu()
@@ -830,8 +845,6 @@ namespace ZoteroTray
 
 		private void RegisterHotkey(string spec, bool allowRetry, bool notifyUi)
 		{
-			string previousSpec = _hotkeySpec ?? "";
-			bool hadRegistered = _hotkeyWindow.IsRegistered;
 			string nextSpec = spec ?? "";
 			if (_hotkeyRetryTimer != null)
 			{
@@ -892,25 +905,7 @@ namespace ZoteroTray
 			}
 			else
 			{
-				if (!allowRetry && hadRegistered && !string.IsNullOrWhiteSpace(previousSpec)
-					&& !string.Equals(previousSpec, nextSpec, StringComparison.OrdinalIgnoreCase))
-				{
-					string rollbackError;
-					if (_hotkeyWindow.Register(previousSpec, out rollbackError))
-					{
-						_hotkeySpec = previousSpec;
-						_options.Hotkey = previousSpec;
-						_lastHotkeyError = "";
-						Logger.Log("Restored previous global hotkey after failure: " + previousSpec);
-					}
-					else
-					{
-						_hotkeySpec = "";
-						_options.Hotkey = "";
-						_lastHotkeyError = error;
-					}
-				}
-				else
+				if (!_hotkeyWindow.IsRegistered)
 				{
 					_hotkeySpec = allowRetry ? nextSpec : "";
 					if (!allowRetry)
@@ -933,12 +928,13 @@ namespace ZoteroTray
 
 		private void OnPluginConnected()
 		{
+			StopDisconnectSafetyTimer();
 			_pluginConnected = true;
 			_quitting = false;
 			Logger.Log("Plugin connected.");
 			_windows.DiscoverFallback();
 			bool autostartEnabled = IsAutostartEnabled();
-			if (autostartEnabled)
+			if (autostartEnabled && _options.SelfTestSeconds <= 0)
 			{
 				EnsureAutostartEntryFlag();
 			}
@@ -959,6 +955,7 @@ namespace ZoteroTray
 				_autoHideStarted = DateTime.UtcNow;
 				_autoHideTimer.Start();
 				Logger.Log("Auto-hide armed for Windows autostart; waiting for main window handle.");
+				AutoHideTick(false);
 			}
 			else if (_options.AutoHide && !_launchedFromAutostart)
 			{
@@ -981,12 +978,11 @@ namespace ZoteroTray
 			// within a second or two and cancels this timer.
 			if (!_quitting && !_parentExited && !_windows.AnyVisible())
 			{
-				WinTimer safety = new WinTimer();
-				safety.Interval = 5000;
-				safety.Tick += delegate
+				_disconnectSafetyTimer = new WinTimer();
+				_disconnectSafetyTimer.Interval = 5000;
+				_disconnectSafetyTimer.Tick += delegate
 				{
-					safety.Stop();
-					safety.Dispose();
+					StopDisconnectSafetyTimer();
 					if (!_pluginConnected && !_quitting && !_parentExited && !_windows.AnyVisible())
 					{
 						Logger.Log("Plugin did not reconnect; showing Zotero as a safety measure.");
@@ -994,13 +990,23 @@ namespace ZoteroTray
 						UpdateTrayText();
 					}
 				};
-				safety.Start();
+				_disconnectSafetyTimer.Start();
 			}
 		}
 
-		private void AutoHideTick()
+		private void StopDisconnectSafetyTimer()
 		{
-			if (_autoHideDone || _parentExited || _exiting)
+			if (_disconnectSafetyTimer != null)
+			{
+				_disconnectSafetyTimer.Stop();
+				_disconnectSafetyTimer.Dispose();
+				_disconnectSafetyTimer = null;
+			}
+		}
+
+		private void AutoHideTick(bool discoverIfMissing = true)
+		{
+			if (_autoHideDone || _quitting || _parentExited || _exiting)
 			{
 				_autoHideTimer.Stop();
 				return;
@@ -1011,7 +1017,7 @@ namespace ZoteroTray
 				Logger.Log("Auto-hide cancelled: plugin never connected.");
 				return;
 			}
-			if (_windows.Count == 0 && (DateTime.UtcNow - _autoHideStarted).TotalSeconds > 1)
+			if (discoverIfMissing && _windows.Count == 0)
 			{
 				_windows.DiscoverFallback();
 			}
@@ -1071,10 +1077,18 @@ namespace ZoteroTray
 					break;
 				case "DISCOVER":
 					_windows.DiscoverFallback();
+					if (_autoHideTimer.Enabled)
+					{
+						AutoHideTick(false);
+					}
 					UpdateTrayText();
 					break;
 				case "WINDOW_ADD":
 					_windows.AddHandle(argument);
+					if (_autoHideTimer.Enabled)
+					{
+						AutoHideTick();
+					}
 					UpdateTrayText();
 					break;
 				case "WINDOW_REMOVE":
@@ -1109,6 +1123,7 @@ namespace ZoteroTray
 					{
 						_options.Lang = argument;
 						RebuildMenuText();
+						UpdateTrayText();
 					}
 					break;
 				case "SET_TOOLTIP":
@@ -1146,6 +1161,7 @@ namespace ZoteroTray
 					OpenFolder(_options.DataDir);
 					break;
 				case "RESTARTING":
+					_quitting = true;
 					_restartRequested = true;
 					_pendingAction = true;
 					_pendingActionName = "RESTART";
@@ -1239,6 +1255,10 @@ namespace ZoteroTray
 			}
 			_pendingAction = true;
 			_pendingActionName = command;
+			if (command == "QUIT")
+			{
+				_restartRequested = false;
+			}
 			_pendingTimer.Start();
 			SendToPlugin(command);
 			UpdateMenu();
@@ -1258,6 +1278,12 @@ namespace ZoteroTray
 			}
 			_pendingAction = false;
 			Logger.Log("Pending action timed out: " + _pendingActionName);
+			if (_pendingActionName == "RESTART")
+			{
+				_quitting = false;
+			}
+			_pendingActionName = "";
+			_restartRequested = false;
 			ShowBalloon(L("Zotero 未响应", "Zotero did not respond"),
 				L("可以再试一次，或在 Zotero 中手动退出。", "Try again, or quit from within Zotero."),
 				ToolTipIcon.Warning);
@@ -1319,16 +1345,22 @@ namespace ZoteroTray
 
 		private static void EnsureAutostartEntryFlag()
 		{
+			const string run = @"Software\Microsoft\Windows\CurrentVersion\Run";
 			try
 			{
-				using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
-					@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+				using (RegistryKey key = Registry.CurrentUser.OpenSubKey(run, false))
 				{
-					if (key == null)
+					string command = key == null ? null
+						: key.GetValue("Zotero", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+					if (string.IsNullOrWhiteSpace(command) || HasAutostartFlag(command))
 					{
 						return;
 					}
-					string command = key.GetValue("Zotero", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+				}
+				using (RegistryKey key = Registry.CurrentUser.OpenSubKey(run, true))
+				{
+					string command = key == null ? null
+						: key.GetValue("Zotero", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
 					if (string.IsNullOrWhiteSpace(command) || HasAutostartFlag(command))
 					{
 						return;
@@ -1451,7 +1483,15 @@ namespace ZoteroTray
 			form.ShowIcon = false;
 			form.ClientSize = new Size(460, 212);
 			form.Padding = new Padding(16);
-			form.Font = SystemFonts.MessageBoxFont;
+			Font aboutFont = SystemFonts.MessageBoxFont;
+			form.Font = aboutFont;
+			form.Disposed += delegate
+			{
+				if (aboutFont != null)
+				{
+					aboutFont.Dispose();
+				}
+			};
 			form.BackColor = highContrast ? SystemColors.Window : colors.Surface;
 			form.ForeColor = highContrast ? SystemColors.WindowText : colors.Text;
 			_aboutForm = form;
@@ -1548,16 +1588,46 @@ namespace ZoteroTray
 			_ipc.Send(line);
 		}
 
-		public void Post(Action action)
+		private void Post(Action action)
 		{
 			lock (_uiQueueLock)
 			{
+				if (_exiting || _hotkeyWindow.Handle == IntPtr.Zero)
+				{
+					return;
+				}
 				_uiQueue.Enqueue(action);
+				if (Interlocked.Exchange(ref _drainPosted, 1) == 0 && !PostDrainMessage())
+				{
+					// A full Windows message queue can reject the post. Retry off the UI thread.
+					ThreadPool.QueueUserWorkItem(RetryDrainPost);
+				}
+			}
+		}
+
+		private bool PostDrainMessage()
+		{
+			return NativeMethods.PostMessage(_hotkeyWindow.Handle, HotkeyWindow.WmAppDrain, IntPtr.Zero, IntPtr.Zero);
+		}
+
+		private void RetryDrainPost(object state)
+		{
+			while (true)
+			{
+				lock (_uiQueueLock)
+				{
+					if (_exiting || _hotkeyWindow.Handle == IntPtr.Zero || PostDrainMessage())
+					{
+						return;
+					}
+				}
+				Thread.Sleep(10);
 			}
 		}
 
 		private void DrainUiQueue()
 		{
+			Interlocked.Exchange(ref _drainPosted, 0);
 			while (true)
 			{
 				Action action = null;
@@ -1587,18 +1657,20 @@ namespace ZoteroTray
 		{
 			try
 			{
-				Process parent = Process.GetProcessById(_options.ZoteroPid);
-				parent.WaitForExit();
+				using (Process parent = Process.GetProcessById(_options.ZoteroPid))
+				{
+					parent.WaitForExit();
+				}
 			}
 			catch
 			{
 			}
-			_parentExited = true;
 			Post(OnParentExited);
 		}
 
 		private void OnParentExited()
 		{
+			_parentExited = true;
 			Logger.Log("Zotero process exited.");
 			if (_restartRequested || (_pendingAction && _pendingActionName == "RESTART"))
 			{
@@ -1627,9 +1699,8 @@ namespace ZoteroTray
 			// because Zotero's eRestart drops command-line arguments such as
 			// -profile and -datadir. Keep those arguments and clear the autostart marker.
 			Logger.Log("Relaunching Zotero with its original arguments and no autostart marker.");
-			Thread.Sleep(1000);
 			WaitForProfileUnlock();
-			Thread.Sleep(1500);
+			Thread.Sleep(300);
 			bool started = false;
 			int newPid = 0;
 			DateTime launchTime = DateTime.UtcNow;
@@ -1686,7 +1757,8 @@ namespace ZoteroTray
 				return;
 			}
 			string lockFile = Path.Combine(_options.ProfileDir, "parent.lock");
-			for (int i = 0; i < 40; i++)
+			Stopwatch wait = Stopwatch.StartNew();
+			while (wait.ElapsedMilliseconds < 10000)
 			{
 				if (!File.Exists(lockFile))
 				{
@@ -1701,13 +1773,12 @@ namespace ZoteroTray
 						return;
 					}
 				}
-				catch (IOException)
+				catch (IOException) {}
+				catch (UnauthorizedAccessException) {}
+				int remaining = 10000 - (int)wait.ElapsedMilliseconds;
+				if (remaining > 0)
 				{
-					Thread.Sleep(250);
-				}
-				catch (UnauthorizedAccessException)
-				{
-					Thread.Sleep(250);
+					Thread.Sleep(Math.Min(100, remaining));
 				}
 			}
 			Logger.Log("Profile lock still held after 10s; starting Zotero anyway.");
@@ -1939,15 +2010,89 @@ namespace ZoteroTray
 		{
 			try
 			{
+				string commandLine = QueryProcessCommandLine(pid);
+				if (!string.IsNullOrEmpty(commandLine))
+				{
+					Logger.Log("Read parent command line via NtQueryInformationProcess.");
+					return commandLine;
+				}
+			}
+			catch (EntryPointNotFoundException) {}
+			Logger.Log("Native command line query unavailable; trying WMI.");
+			return GetZoteroCommandLineFromWmi(pid);
+		}
+
+		private static string QueryProcessCommandLine(int pid)
+		{
+			const int processCommandLineInformation = 60;
+			const int statusInfoLengthMismatch = unchecked((int)0xC0000004);
+			const int statusBufferTooSmall = unchecked((int)0xC0000023);
+			const int statusBufferOverflow = unchecked((int)0x80000005);
+			IntPtr process = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+			if (process == IntPtr.Zero)
+			{
+				return null;
+			}
+			try
+			{
+				int size = 1024;
+				while (size <= 128 * 1024)
+				{
+					IntPtr buffer = Marshal.AllocHGlobal(size);
+					try
+					{
+						int required;
+						int status = NativeMethods.NtQueryInformationProcess(
+							process, processCommandLineInformation, buffer, size, out required);
+						if (status == statusInfoLengthMismatch || status == statusBufferTooSmall || status == statusBufferOverflow)
+						{
+							size = Math.Max(required, size * 2);
+							continue;
+						}
+						if (status < 0)
+						{
+							return null;
+						}
+						NativeMethods.UNICODE_STRING result = (NativeMethods.UNICODE_STRING)
+							Marshal.PtrToStructure(buffer, typeof(NativeMethods.UNICODE_STRING));
+						long offset = result.Buffer.ToInt64() - buffer.ToInt64();
+						if (result.Length == 0 || (result.Length & 1) != 0 || offset < 0 || offset > size - result.Length)
+						{
+							return null;
+						}
+						return Marshal.PtrToStringUni(result.Buffer, result.Length / 2);
+					}
+					finally
+					{
+						Marshal.FreeHGlobal(buffer);
+					}
+				}
+			}
+			finally
+			{
+				NativeMethods.CloseHandle(process);
+			}
+			return null;
+		}
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		private static string GetZoteroCommandLineFromWmi(int pid)
+		{
+			try
+			{
 				using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
 					"SELECT CommandLine FROM Win32_Process WHERE ProcessId = " + pid))
+				using (ManagementObjectCollection results = searcher.Get())
 				{
-					foreach (ManagementObject item in searcher.Get())
+					foreach (ManagementObject item in results)
 					{
-						object value = item["CommandLine"];
-						if (value != null)
+						using (item)
 						{
-							return value.ToString();
+							object value = item["CommandLine"];
+							if (value != null)
+							{
+								return value.ToString();
+							}
 						}
 					}
 				}
@@ -1961,18 +2106,34 @@ namespace ZoteroTray
 
 		private void ExitApplication()
 		{
-			if (_exiting)
-			{
-				return;
-			}
-			_exiting = true;
 			Logger.Log("Helper exiting.");
+			DisposeResources();
+			Application.Exit();
+		}
+
+		private void DisposeResources()
+		{
+			lock (_uiQueueLock)
+			{
+				if (_exiting)
+				{
+					return;
+				}
+				_exiting = true;
+				_uiQueue.Clear();
+			}
 			try
 			{
-				_autoHideTimer.Stop();
-				_pendingTimer.Stop();
-				_selfTestTimer.Stop();
-				_uiTimer.Stop();
+				_autoHideTimer.Dispose();
+				_pendingTimer.Dispose();
+				_selfTestTimer.Dispose();
+				if (_hotkeyRetryTimer != null)
+				{
+					_hotkeyRetryTimer.Stop();
+					_hotkeyRetryTimer.Dispose();
+				}
+				StopDisconnectSafetyTimer();
+				_ipc.Stop();
 				if (_aboutForm != null && !_aboutForm.IsDisposed)
 				{
 					_aboutForm.Close();
@@ -1982,23 +2143,23 @@ namespace ZoteroTray
 					NativeMethods.UnhookWinEvent(_fgHook);
 					_fgHook = IntPtr.Zero;
 				}
-				if (_hotkeyWindow != null)
-				{
-					_hotkeyWindow.Dispose();
-				}
-				if (_ipc != null)
-				{
-					_ipc.Stop();
-				}
+				_hotkeyWindow.Dispose();
 				if (_tray != null)
 				{
 					_tray.Visible = false;
 					_tray.Dispose();
 					_tray = null;
 				}
+				if (_trayIcon != null)
+				{
+					_trayIcon.Dispose();
+				}
 				if (_menu != null)
 				{
 					_menu.Dispose();
+				}
+				if (_menuFont != null)
+				{
 					_menuFont.Dispose();
 				}
 			}
@@ -2006,15 +2167,8 @@ namespace ZoteroTray
 			{
 				Logger.Log("Error during exit: " + ex.Message);
 			}
-			try
-			{
-				_mutex.ReleaseMutex();
-			}
-			catch
-			{
-			}
-			Application.Exit();
 		}
+
 	}
 
 	internal sealed class TrayColors : ProfessionalColorTable
@@ -2148,7 +2302,8 @@ namespace ZoteroTray
 		public void AddHandle(string value)
 		{
 			long raw;
-			if (!Int64.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out raw))
+			if (!Int64.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out raw)
+				|| raw <= 0 || (IntPtr.Size == 4 && raw > Int32.MaxValue))
 			{
 				return;
 			}
@@ -2170,7 +2325,8 @@ namespace ZoteroTray
 		public void RemoveHandle(string value)
 		{
 			long raw;
-			if (!Int64.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out raw))
+			if (!Int64.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out raw)
+				|| raw <= 0 || (IntPtr.Size == 4 && raw > Int32.MaxValue))
 			{
 				return;
 			}
@@ -2617,7 +2773,6 @@ namespace ZoteroTray
 	internal sealed class IpcServer
 	{
 		private readonly Options _options;
-		private readonly TrayContext _owner;
 		private readonly string _token;
 		private readonly object _clientLock = new object();
 		private TcpListener _listener;
@@ -2630,10 +2785,9 @@ namespace ZoteroTray
 		public event Action PluginDisconnected;
 		public event Action<string> CommandReceived;
 
-		public IpcServer(Options options, TrayContext owner)
+		public IpcServer(Options options)
 		{
 			_options = options;
-			_owner = owner;
 			_token = Util.RandomToken();
 		}
 
@@ -2647,7 +2801,6 @@ namespace ZoteroTray
 			try
 			{
 				Directory.CreateDirectory(_options.IpcDir);
-				PruneStaleInfoFiles();
 				_listener = new TcpListener(IPAddress.Loopback, 0);
 				_listener.Start(4);
 				_running = true;
@@ -2657,6 +2810,11 @@ namespace ZoteroTray
 				_acceptThread.Name = "Zotero tray IPC accept";
 				_acceptThread.Start();
 				Logger.Log("IPC listening on 127.0.0.1:" + Port);
+				ThreadPool.QueueUserWorkItem(delegate
+				{
+					PruneStaleInfoFiles();
+					Logger.PruneOldLogs();
+				});
 			}
 			catch (Exception ex)
 			{
@@ -2676,9 +2834,8 @@ namespace ZoteroTray
 					}
 					try
 					{
-						Match match = Regex.Match(File.ReadAllText(file), @"(?:\{|,)\s*""zoteroPid""\s*:\s*(\d+)\s*[,}]");
 						int pid;
-						if (!int.TryParse(match.Groups[1].Value, out pid) || pid <= 0 || pid == _options.ZoteroPid)
+						if (!TryReadZoteroPid(File.ReadAllText(file), out pid) || pid == _options.ZoteroPid)
 						{
 							continue;
 						}
@@ -2711,6 +2868,36 @@ namespace ZoteroTray
 			}
 		}
 
+		private static bool TryReadZoteroPid(string json, out int pid)
+		{
+			const string key = "\"zoteroPid\"";
+			pid = 0;
+			int index = json.IndexOf(key, StringComparison.Ordinal);
+			if (index < 0)
+			{
+				return false;
+			}
+			int before = index - 1;
+			while (before >= 0 && char.IsWhiteSpace(json[before])) before--;
+			if (before < 0 || (json[before] != '{' && json[before] != ','))
+			{
+				return false;
+			}
+			index += key.Length;
+			while (index < json.Length && char.IsWhiteSpace(json[index])) index++;
+			if (index == json.Length || json[index++] != ':')
+			{
+				return false;
+			}
+			while (index < json.Length && char.IsWhiteSpace(json[index])) index++;
+			int start = index;
+			while (index < json.Length && json[index] >= '0' && json[index] <= '9') index++;
+			int length = index - start;
+			while (index < json.Length && char.IsWhiteSpace(json[index])) index++;
+			return length > 0 && index < json.Length && (json[index] == ',' || json[index] == '}')
+				&& int.TryParse(json.Substring(start, length), out pid) && pid > 0;
+		}
+
 		private string InfoFile
 		{
 			get { return Path.Combine(_options.IpcDir, _options.ZoteroPid + ".json"); }
@@ -2726,6 +2913,7 @@ namespace ZoteroTray
 					+ "\"helperPid\":" + Process.GetCurrentProcess().Id + ","
 					+ "\"zoteroPid\":" + _options.ZoteroPid + ","
 					+ "\"protocol\":2,"
+					+ "\"shiftSequence\":true,"
 					+ "\"version\":\"" + EscapeJson(Assembly.GetExecutingAssembly().GetName().Version.ToString()) + "\","
 					+ "\"pluginVersion\":\"" + EscapeJson(_options.PluginVersion) + "\","
 					+ "\"started\":" + DateTimeOffset.UtcNow.ToUnixTimeSeconds()
@@ -2828,14 +3016,22 @@ namespace ZoteroTray
 						continue;
 					}
 					// Sample Shift on the socket thread before queuing other UI work.
-					if (string.Equals(line, "CHECK_SHIFT", StringComparison.OrdinalIgnoreCase))
+					const string checkShift = "CHECK_SHIFT";
+					if (string.Equals(line, checkShift, StringComparison.OrdinalIgnoreCase)
+						|| line.StartsWith(checkShift + " ", StringComparison.OrdinalIgnoreCase))
 					{
+						string sequence = line.Substring(checkShift.Length).Trim();
+						long parsed;
+						if (sequence.Length > 0 && !long.TryParse(sequence, NumberStyles.None, CultureInfo.InvariantCulture, out parsed))
+						{
+							continue;
+						}
 						bool down = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
 						lock (_clientLock)
 						{
 							if (_client == client)
 							{
-								Send("SHIFT_STATE " + (down ? "1" : "0"));
+								Send("SHIFT_STATE " + (sequence.Length > 0 ? sequence + " " : "") + (down ? "1" : "0"));
 							}
 						}
 					}
@@ -2964,14 +3160,19 @@ namespace ZoteroTray
 	internal sealed class HotkeyWindow : NativeWindow, IDisposable
 	{
 		private const int WmHotkey = 0x0312;
-		private const int HotkeyId = 0x5A54;
-		private bool _registered;
+		internal const int WmAppDrain = 0x8001; // WM_APP + 1
+		private const int HotkeyIdPrimary = 0x5A54;
+		private const int HotkeyIdSecondary = 0x5A55;
+		private int _activeHotkeyId;
+		private uint _activeModifiers;
+		private uint _activeVirtualKey;
 
 		public event Action HotkeyPressed;
+		public event Action DrainRequested;
 
 		public bool IsRegistered
 		{
-			get { return _registered; }
+			get { return _activeHotkeyId != 0; }
 		}
 
 		public HotkeyWindow()
@@ -2990,38 +3191,47 @@ namespace ZoteroTray
 			{
 				return false;
 			}
-			Unregister();
-			if (!NativeMethods.RegisterHotKey(Handle, HotkeyId, modifiers | NativeMethods.MOD_NOREPEAT, virtualKey))
+			if (IsRegistered && modifiers == _activeModifiers && virtualKey == _activeVirtualKey)
+			{
+				return true;
+			}
+			int nextId = _activeHotkeyId == HotkeyIdPrimary ? HotkeyIdSecondary : HotkeyIdPrimary;
+			if (!NativeMethods.RegisterHotKey(Handle, nextId, modifiers | NativeMethods.MOD_NOREPEAT, virtualKey))
 			{
 				error = "the combination is already used by another application";
 				return false;
 			}
-			_registered = true;
+			Unregister();
+			_activeHotkeyId = nextId;
+			_activeModifiers = modifiers;
+			_activeVirtualKey = virtualKey;
 			return true;
 		}
 
 		public void Unregister()
 		{
-			if (_registered)
+			if (IsRegistered)
 			{
-				try
-				{
-					NativeMethods.UnregisterHotKey(Handle, HotkeyId);
-				}
-				catch
-				{
-				}
-				_registered = false;
+				NativeMethods.UnregisterHotKey(Handle, _activeHotkeyId);
+				_activeHotkeyId = 0;
 			}
 		}
 
 		protected override void WndProc(ref Message m)
 		{
-			if (m.Msg == WmHotkey && m.WParam.ToInt32() == HotkeyId)
+			if (m.Msg == WmHotkey && IsRegistered && m.WParam.ToInt32() == _activeHotkeyId)
 			{
 				if (HotkeyPressed != null)
 				{
 					HotkeyPressed();
+				}
+				return;
+			}
+			if (m.Msg == WmAppDrain)
+			{
+				if (DrainRequested != null)
+				{
+					DrainRequested();
 				}
 				return;
 			}
@@ -3144,6 +3354,7 @@ namespace ZoteroTray
 
 	internal static class NativeMethods
 	{
+		public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 		public const int SW_HIDE = 0;
 		public const int SW_RESTORE = 9;
 		public const int SW_MAXIMIZE = 3;
@@ -3165,6 +3376,27 @@ namespace ZoteroTray
 		public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 		public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
 			int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+		[StructLayout(LayoutKind.Sequential)]
+		public struct UNICODE_STRING
+		{
+			public ushort Length;
+			public ushort MaximumLength;
+			public IntPtr Buffer;
+		}
+
+		[DllImport("kernel32.dll", SetLastError = true)]
+		public static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+
+		[DllImport("kernel32.dll")]
+		public static extern bool CloseHandle(IntPtr handle);
+
+		[DllImport("ntdll.dll")]
+		public static extern int NtQueryInformationProcess(
+			IntPtr process, int informationClass, IntPtr buffer, int bufferSize, out int returnLength);
+
+		[DllImport("user32.dll", SetLastError = true)]
+		public static extern bool PostMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
 
 		[DllImport("user32.dll")]
 		public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);

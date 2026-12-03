@@ -319,6 +319,7 @@
 			Tab: "Tab",
 			Enter: "Enter",
 			Pause: "Pause",
+			PrintScreen: "PrintScreen",
 			ScrollLock: "ScrollLock",
 			NumLock: "NumLock",
 			CapsLock: "CapsLock"

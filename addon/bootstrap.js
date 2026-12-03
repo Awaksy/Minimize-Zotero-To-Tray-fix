@@ -48,12 +48,15 @@ var ZoteroInTray = {
 	prefPaneID: "zotero-in-tray-prefs",
 	lockedWindows: new Map(),
 	retryTimer: null,
+	helperCleanupTimer: null,
 	_syncingAutostart: false,
 	_settingHotkeyFromUI: false,
 	lastHotkeyStatus: null,
 	_hotkeyWaiters: [],
 	_shownWaiters: [],
 	_shiftQuery: null,
+	_shiftSeq: 0,
+	_textEncoder: null,
 	_textDecoder: null,
 	_connSeq: 0,
 	allowAutoHide: false,
@@ -87,7 +90,7 @@ var ZoteroInTray = {
 	// Lifecycle
 	// ---------------------------------------------------------------------
 
-	init: async function ({ id, version, rootURI }, reason) {
+	init: function ({ id, version, rootURI }, reason) {
 		this.id = id;
 		this.version = version;
 		this.rootURI = rootURI;
@@ -122,6 +125,19 @@ var ZoteroInTray = {
 			this.pid = 0;
 		}
 
+		this.log("Initializing " + this.version + " (Zotero PID " + this.pid + ")");
+		Zotero.ZoteroInTray = this;
+
+		this.migrateOldPrefs();
+		this.registerPreferences();
+		this.registerPrefObservers();
+		this.registerQuitObservers();
+		this.lockExistingWindows();
+
+		this.startHelperInBackground();
+	},
+
+	startHelperInBackground: async function () {
 		// A manually replaced XPI can still have old Add-on Manager metadata.
 		// Use the packaged version when choosing the helper executable.
 		try {
@@ -132,22 +148,21 @@ var ZoteroInTray = {
 			this.log("Could not read packaged version: " + e);
 		}
 
-		this.log("Initializing " + this.version + " (Zotero PID " + this.pid + ")");
-		Zotero.ZoteroInTray = this;
-
-		this.migrateOldPrefs();
-		this.registerPreferences();
-		this.registerPrefObservers();
-		this.registerQuitObservers();
-		this.lockExistingWindows();
+		if (this.isShuttingDown) {
+			return;
+		}
 
 		try {
 			await this.startHelper();
 		}
 		catch (e) {
+			if (this.isShuttingDown) {
+				return;
+			}
 			this.lastError = e && e.message ? e.message : String(e);
 			this.log("Helper startup failed: " + this.lastError);
-			Zotero.logError(e);
+			try { Zotero.logError(e); }
+			catch (logError) {}
 			// Do not intercept close and do not auto-hide if the helper is not
 			// available. This is the safety net for the old plugin's lockout bug.
 			this.notify(
@@ -170,6 +185,11 @@ var ZoteroInTray = {
 			this.retryTimer = null;
 		}
 
+		if (this.helperCleanupTimer) {
+			clearTimeout(this.helperCleanupTimer);
+			this.helperCleanupTimer = null;
+		}
+
 		this.unregisterPrefObservers();
 		this.unregisterQuitObservers();
 
@@ -188,6 +208,14 @@ var ZoteroInTray = {
 		// so it can remove its tray icon and IPC info file before exiting.
 		if (!this.isRestarting) {
 			this.sendRaw("SHUTDOWN_HELPER");
+			try {
+				if (!this.helperReady && this.helperProcess && this.helperProcess.isRunning) {
+					this.helperProcess.kill();
+				}
+			}
+			catch (e) {
+				this.log("Could not stop the starting helper: " + e);
+			}
 		}
 		this.closeConnection();
 		this.helperProcess = null;
@@ -222,22 +250,21 @@ var ZoteroInTray = {
 
 	migrateOldPrefs: function () {
 		try {
-			let hotkey = this.getPref("hotkey", "");
-			if (!hotkey) {
-				let ctrl = this.getPref("hotkey.ctrl", false);
-				let alt = this.getPref("hotkey.alt", true);
-				let shift = this.getPref("hotkey.shift", false);
-				let key = this.getPref("hotkey.key", "");
-				if (key && /^[a-zA-Z0-9]$/.test(key)) {
-					let parts = [];
-					if (ctrl) parts.push("Ctrl");
-					if (alt) parts.push("Alt");
-					if (shift) parts.push("Shift");
-					parts.push(key.toUpperCase());
-					hotkey = parts.join("+");
-					this.setPref("hotkey", hotkey);
-				}
+			let key = this.getPref("hotkey.key", "");
+			if (!key) {
+				return;
 			}
+			// The default 2.x shortcut does not indicate that the user chose it.
+			let hasUserHotkey = Services.prefs.prefHasUserValue(this.PREF_BRANCH + "hotkey");
+			if (!hasUserHotkey && /^[a-zA-Z0-9]$/.test(key)) {
+				let parts = [];
+				if (this.getPref("hotkey.ctrl", false)) parts.push("Ctrl");
+				if (this.getPref("hotkey.alt", true)) parts.push("Alt");
+				if (this.getPref("hotkey.shift", false)) parts.push("Shift");
+				parts.push(key.toUpperCase());
+				this.setPref("hotkey", parts.join("+"));
+			}
+			this.setPref("hotkey.key", "");
 		}
 		catch (e) {
 			this.log("Pref migration failed: " + e);
@@ -349,7 +376,9 @@ var ZoteroInTray = {
 				for (let window of Array.from(this.lockedWindows.keys())) {
 					this.unlockWindow(window);
 				}
-				this.sendRaw("QUITTING");
+				if (!this.isRestarting) {
+					this.sendRaw("QUITTING");
+				}
 			}
 			else if (topic === "quit-application-aborted") {
 				this.isQuitting = false;
@@ -492,7 +521,8 @@ var ZoteroInTray = {
 		}
 		this.lastCloseHandledAt = now;
 
-		if (!shiftDown && this.helperReady) {
+		let action = this.getPref("closeAction", "tray");
+		if (action !== "quit" && !shiftDown && this.helperReady) {
 			shiftDown = await this.checkShift();
 		}
 		let locked = this.lockedWindows.get(window);
@@ -508,7 +538,6 @@ var ZoteroInTray = {
 			return;
 		}
 
-		let action = this.getPref("closeAction", "tray");
 		if (action === "quit") {
 			this.quitZotero(false);
 			return;
@@ -557,19 +586,17 @@ var ZoteroInTray = {
 		if (this._shiftQuery) {
 			return Promise.resolve(false);
 		}
+		let seq = String(++this._shiftSeq);
 		return new Promise((resolve) => {
-			let timer = setTimeout(() => {
-				// Keep this slot until the response or disconnect so a late reply
-				// cannot be mistaken for the next close request's key state.
-				resolve(false);
-			}, 150);
-			this._shiftQuery = (pressed) => {
+			let finish = (pressed) => {
 				clearTimeout(timer);
 				this._shiftQuery = null;
 				resolve(pressed);
 			};
-			if (!this.send("CHECK_SHIFT")) {
-				this._shiftQuery(false);
+			let timer = setTimeout(() => finish(false), 150);
+			this._shiftQuery = { seq, finish };
+			if (!this.send("CHECK_SHIFT " + seq)) {
+				finish(false);
 			}
 		});
 	},
@@ -612,6 +639,7 @@ var ZoteroInTray = {
 				this.isQuitting = false;
 				this.isRestarting = false;
 				this.lockExistingWindows();
+				this.sendRaw("QUIT_CANCELED");
 			}
 		}
 	},
@@ -646,62 +674,99 @@ var ZoteroInTray = {
 
 	ensureHelperFile: async function () {
 		let target = this.getHelperFile();
-		let bytes;
-		if (this.rootURI.startsWith("jar:")) {
-			let jarPath = this.rootURI.substring(4);
-			let bang = jarPath.indexOf("!");
-			if (bang >= 0) {
-				jarPath = jarPath.substring(0, bang);
-			}
-			let fileHandler = Cc["@mozilla.org/network/protocol;1?name=file"]
-				.getService(Ci.nsIFileProtocolHandler);
-			let xpiFile = fileHandler.getFileFromURLSpec(jarPath);
-			let zipReader = Cc["@mozilla.org/libjar/zip-reader;1"].createInstance(Ci.nsIZipReader);
-			zipReader.open(xpiFile);
+		let meta = target.clone();
+		meta.leafName += ".meta";
+		let entry = "bin/ZoteroTrayHelper.exe";
+		let isJar = this.rootURI.startsWith("jar:");
+		let sourceURI = isJar ? this.rootURI.substring(4, this.rootURI.indexOf("!/")) : this.rootURI + entry;
+		let fileHandler = Cc["@mozilla.org/network/protocol;1?name=file"]
+			.getService(Ci.nsIFileProtocolHandler);
+		let source = fileHandler.getFileFromURLSpec(sourceURI);
+		let sourceMtime = source.lastModifiedTime;
+		let sourceSize = source.fileSize;
+
+		if (target.exists() && meta.exists()) {
 			try {
-				let entry = "bin/ZoteroTrayHelper.exe";
+				let stamp = JSON.parse(await Zotero.File.getContentsAsync(meta.path));
+				if (stamp.sourcePath === source.path && stamp.sourceMtime === sourceMtime
+					&& stamp.sourceSize === sourceSize && sourceMtime === source.lastModifiedTime
+					&& sourceSize === source.fileSize && stamp.targetMtime === target.lastModifiedTime
+					&& stamp.targetSize === target.fileSize) {
+					this.helperPath = target.path;
+					return target;
+				}
+			}
+			catch (e) {
+				// A missing or unreadable stamp is a cache miss.
+			}
+		}
+
+		let bytes;
+		if (isJar) {
+			let zipReader = Cc["@mozilla.org/libjar/zip-reader;1"].createInstance(Ci.nsIZipReader);
+			zipReader.open(source);
+			try {
 				if (!zipReader.hasEntry(entry)) {
 					throw new Error("Helper not found inside the XPI");
 				}
-				let stream = zipReader.getInputStream(entry);
-				let binary = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
-				binary.setInputStream(stream);
-				bytes = binary.readBytes(binary.available());
-				binary.close();
+				bytes = this.readHelperBytes(zipReader.getInputStream(entry));
 			}
 			finally {
 				zipReader.close();
 			}
 		}
 		else {
-			let source = this.rootURI + "bin/ZoteroTrayHelper.exe";
-			let fileHandler = Cc["@mozilla.org/network/protocol;1?name=file"]
-				.getService(Ci.nsIFileProtocolHandler);
-			let sourceFile = fileHandler.getFileFromURLSpec(source);
-			if (!sourceFile.exists()) {
-				throw new Error("Helper not found in the plugin directory");
-			}
 			let stream = Cc["@mozilla.org/network/file-input-stream;1"].createInstance(Ci.nsIFileInputStream);
-			stream.init(sourceFile, 0x01, 0o444, 0);
-			let binary = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
-			binary.setInputStream(stream);
-			bytes = binary.readBytes(binary.available());
-			binary.close();
+			stream.init(source, 0x01, 0o444, 0);
+			bytes = this.readHelperBytes(stream);
 		}
 
+		let matches = false;
 		if (target.exists() && target.fileSize === bytes.length) {
 			try {
-				if (await Zotero.File.getBinaryContentsAsync(target.path) === bytes) {
-					this.helperPath = target.path;
-					this.cleanupOldHelpers(target);
-					return target;
-				}
+				matches = await Zotero.File.getBinaryContentsAsync(target.path) === bytes;
 			}
 			catch (e) {
 				this.log("Could not verify cached helper: " + e);
 			}
 		}
 
+		if (!matches) {
+			this.extractHelper(target, bytes);
+			target = target.clone();
+		}
+		try {
+			if (sourceMtime === source.lastModifiedTime && sourceSize === source.fileSize) {
+				await Zotero.File.putContentsAsync(meta.path, JSON.stringify({
+					sourcePath: source.path, sourceMtime, sourceSize,
+					targetMtime: target.lastModifiedTime, targetSize: target.fileSize
+				}));
+			}
+		}
+		catch (e) {
+			this.log("Could not update helper cache metadata: " + e);
+		}
+		this.helperPath = target.path;
+		return target;
+	},
+
+	readHelperBytes: function (stream) {
+		let binary = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+		binary.setInputStream(stream);
+		try {
+			let chunks = [];
+			let available;
+			while ((available = binary.available()) > 0) {
+				chunks.push(binary.readBytes(available));
+			}
+			return chunks.join("");
+		}
+		finally {
+			binary.close();
+		}
+	},
+
+	extractHelper: function (target, bytes) {
 		this.log("Extracting helper to " + target.path);
 		let temp = target.clone();
 		temp.leafName = target.leafName + ".tmp";
@@ -718,22 +783,25 @@ var ZoteroInTray = {
 			finally {
 				output.close();
 			}
-			if (target.exists()) {
-				try {
-					target.remove(false);
-				}
-				catch (e) {
-					let backupName = target.leafName + ".old";
-					backup = target.clone();
-					backup.leafName = backupName;
-					if (backup.exists()) {
-						backupName += "-" + Date.now();
-					}
-					backup = target.clone();
-					backup.moveTo(target.parent, backupName);
-				}
+			try {
+				temp.moveTo(target.parent, target.leafName);
 			}
-			temp.moveTo(target.parent, target.leafName);
+			catch (e) {
+				if (!target.isFile()) {
+					throw e;
+				}
+				// A running Windows executable can be renamed even if it cannot be replaced.
+				let backupName = target.leafName + ".old";
+				let old = target.clone();
+				old.leafName = backupName;
+				if (old.exists()) {
+					backupName += "-" + Date.now();
+				}
+				old = target.clone();
+				old.moveTo(target.parent, backupName);
+				backup = old;
+				temp.moveTo(target.parent, target.leafName);
+			}
 		}
 		catch (e) {
 			if (backup && backup.path !== target.path && !target.exists()) {
@@ -746,9 +814,18 @@ var ZoteroInTray = {
 			catch (cleanupError) {}
 			throw e;
 		}
-		this.helperPath = target.path;
-		this.cleanupOldHelpers(target);
-		return target;
+	},
+
+	deferHelperCleanup: function (target) {
+		if (this.helperCleanupTimer) {
+			clearTimeout(this.helperCleanupTimer);
+		}
+		this.helperCleanupTimer = setTimeout(() => {
+			this.helperCleanupTimer = null;
+			if (!this.isShuttingDown) {
+				this.cleanupOldHelpers(target);
+			}
+		}, 5000);
 	},
 
 	cleanupOldHelpers: function (current) {
@@ -821,6 +898,10 @@ var ZoteroInTray = {
 		this.helperStarting = true;
 		try {
 			let helperFile = await this.ensureHelperFile();
+			if (this.isShuttingDown) {
+				return;
+			}
+			this.deferHelperCleanup(helperFile);
 			if (!helperFile.exists()) {
 				throw new Error("Helper executable is missing");
 			}
@@ -843,29 +924,33 @@ var ZoteroInTray = {
 				}
 			}
 
+			if (this.isShuttingDown) {
+				return;
+			}
+
 			let autoHide = !isRetry && this.allowAutoHide;
 			this.allowAutoHide = false;
 			this.launchHelper(helperFile, staleHelperPid, autoHide);
 
-			for (let i = 0; i < 40; i++) {
-				await this.wait(250);
-				if (this.isShuttingDown) {
-					return;
-				}
-				if (this.helperReady) {
+			let launchedAt = Date.now();
+			let deadline = launchedAt + 10000;
+			let delay = 40;
+			while (Date.now() < deadline) {
+				await this.wait(Math.min(delay, deadline - Date.now()));
+				if (this.isShuttingDown || this.helperReady) {
 					return;
 				}
 				info = await this.readIpcInfo();
-				if (info && info.zoteroPid === this.pid && info.helperPid !== staleHelperPid) {
-					if (await this.connect(info)) {
-						return;
-					}
+				if (this.isShuttingDown) {
+					return;
 				}
-			}
-			// Check once more in case the replacement finished starting at the deadline.
-			info = await this.readIpcInfo();
-			if (info && info.zoteroPid === this.pid && info.helperPid !== staleHelperPid && await this.connect(info)) {
-				return;
+				let remaining = deadline - Date.now();
+				if (remaining > 0 && info && info.zoteroPid === this.pid && info.helperPid !== staleHelperPid
+					&& await this.connect(info, Math.min(5000, remaining))) {
+					return;
+				}
+				let elapsed = Date.now() - launchedAt;
+				delay = elapsed < 400 ? 25 : elapsed < 1500 ? 50 : 150;
 			}
 			throw new Error(this.t(
 				"托盘助手没有在 10 秒内就绪",
@@ -996,7 +1081,10 @@ var ZoteroInTray = {
 	// IPC
 	// ---------------------------------------------------------------------
 
-	connect: async function (info) {
+	connect: async function (info, timeout = 5000) {
+		if (this.isShuttingDown) {
+			return false;
+		}
 		try {
 			this.closeConnection();
 			let seq = ++this._connSeq;
@@ -1017,10 +1105,6 @@ var ZoteroInTray = {
 			this.output = output;
 			this.rxBuffer = "";
 			this._textDecoder = new TextDecoder("utf-8", { stream: true });
-
-			let readyResolve;
-			let readyPromise = new Promise((resolve) => { readyResolve = resolve; });
-			this.readyResolve = readyResolve;
 
 			let pump = Cc["@mozilla.org/network/input-stream-pump;1"].createInstance(Ci.nsIInputStreamPump);
 			pump.init(input, 0, 0, true);
@@ -1065,11 +1149,16 @@ var ZoteroInTray = {
 			pump.asyncRead(listener, null);
 			this.pump = pump;
 
-			this.sendRaw("HELLO " + info.token + " " + this.version);
-			let ready = await Promise.race([
-				readyPromise,
-				this.wait(5000).then(() => false)
-			]);
+			let ready = await new Promise((resolve) => {
+				let timer = setTimeout(() => resolve(false), timeout);
+				this.readyResolve = (ok) => {
+					clearTimeout(timer);
+					resolve(ok);
+				};
+				if (!this.sendRaw("HELLO " + info.token + " " + this.version)) {
+					this.readyResolve(false);
+				}
+			});
 			if (!ready || this._connSeq !== seq) {
 				if (this._connSeq === seq) {
 					this.log("Helper did not send READY");
@@ -1077,7 +1166,7 @@ var ZoteroInTray = {
 				}
 				return false;
 			}
-			if (info.protocol !== this.IPC_PROTOCOL) {
+			if (info.protocol !== this.IPC_PROTOCOL || info.shiftSequence !== true) {
 				// A same-version update can leave the previous helper running.
 				this.sendRaw("SHUTDOWN_HELPER");
 				this.closeConnection();
@@ -1179,11 +1268,13 @@ var ZoteroInTray = {
 				}
 				break;
 			}
-			case "SHIFT_STATE":
-				if (this._shiftQuery) {
-					this._shiftQuery(argument === "1");
+			case "SHIFT_STATE": {
+				let [seq, state] = argument.split(" ");
+				if (this._shiftQuery && this._shiftQuery.seq === seq && (state === "0" || state === "1")) {
+					this._shiftQuery.finish(state === "1");
 				}
 				break;
+			}
 			case "QUIT":
 				this.quitZotero(false);
 				break;
@@ -1211,7 +1302,10 @@ var ZoteroInTray = {
 			return false;
 		}
 		try {
-			let bytes = new TextEncoder().encode(line + "\n");
+			if (!this._textEncoder) {
+				this._textEncoder = new TextEncoder();
+			}
+			let bytes = this._textEncoder.encode(line + "\n");
 			let raw = "";
 			for (let i = 0; i < bytes.length; i++) {
 				raw += String.fromCharCode(bytes[i]);
@@ -1244,7 +1338,7 @@ var ZoteroInTray = {
 		this._connSeq++;
 		this.helperReady = false;
 		if (this._shiftQuery) {
-			this._shiftQuery(false);
+			this._shiftQuery.finish(false);
 		}
 		this.lastHotkeyStatus = null;
 		let pendingReady = this.readyResolve;
@@ -1331,11 +1425,7 @@ var ZoteroInTray = {
 			}
 			let win = windows.find((w) => w === Services.wm.getMostRecentWindow("navigator:browser")) || windows[0];
 			if (this.helperReady) {
-				let shownPromise = new Promise((resolve) => {
-					this._shownWaiters.push(resolve);
-				});
-				this.send("SHOW");
-				await Promise.race([shownPromise, this.wait(800)]);
+				await this.sendAndWait("SHOW", this._shownWaiters, 800, false, false);
 			}
 			for (let i = 0; i < 12; i++) {
 				if (!win.document || !win.document.hidden) {
@@ -1359,6 +1449,24 @@ var ZoteroInTray = {
 		}
 	},
 
+	sendAndWait: function (command, waiters, timeout, timeoutResult, sendFailedResult) {
+		return new Promise((resolve) => {
+			let finish = (result) => {
+				clearTimeout(timer);
+				let index = waiters.indexOf(finish);
+				if (index !== -1) {
+					waiters.splice(index, 1);
+				}
+				resolve(result);
+			};
+			let timer = setTimeout(() => finish(timeoutResult), timeout);
+			waiters.push(finish);
+			if (!this.send(command)) {
+				finish(sendFailedResult);
+			}
+		});
+	},
+
 	setHotkey: async function (value) {
 		let spec = value || "";
 		let previousHotkey = this.getPref("hotkey", this.DEFAULT_HOTKEY) || "";
@@ -1366,6 +1474,7 @@ var ZoteroInTray = {
 			this._settingHotkeyFromUI = true;
 			try {
 				this.setPref("hotkey", spec);
+				this.setPref("hotkey.key", "");
 			}
 			finally {
 				this._settingHotkeyFromUI = false;
@@ -1374,18 +1483,14 @@ var ZoteroInTray = {
 			this.lastHotkeyStatus = status;
 			return status;
 		}
-		let resultPromise = new Promise((resolve) => {
-			this._hotkeyWaiters.push(resolve);
-		});
-		this.send("SET_HOTKEY_NOW " + spec);
-		let result = await Promise.race([
-			resultPromise,
-			this.wait(3000).then(() => ({ ok: false, hotkey: spec, error: "timeout" }))
-		]);
+		let result = await this.sendAndWait("SET_HOTKEY_NOW " + spec, this._hotkeyWaiters, 3000,
+			{ ok: false, hotkey: spec, error: "timeout" },
+			{ ok: false, hotkey: spec, error: "disconnected" });
 		if (result && result.ok) {
 			this._settingHotkeyFromUI = true;
 			try {
 				this.setPref("hotkey", spec);
+				this.setPref("hotkey.key", "");
 			}
 			finally {
 				this._settingHotkeyFromUI = false;
@@ -1580,7 +1685,9 @@ var ZoteroInTray = {
 			if (hex) {
 				this.send("WINDOW_REMOVE " + hex);
 			}
-			this.send("DISCOVER");
+			else if (!this.isQuitting && !this.isShuttingDown) {
+				this.send("DISCOVER");
+			}
 		}
 	}
 };
@@ -1594,7 +1701,7 @@ function uninstall() {
 }
 
 function startup({ id, version, rootURI }, reason) {
-	return ZoteroInTray.init({ id, version, rootURI }, reason);
+	ZoteroInTray.init({ id, version, rootURI }, reason);
 }
 
 function shutdown() {

@@ -35,6 +35,7 @@ Write-Host "Compiling tray helper..." -ForegroundColor Yellow
 $cscArgs = @(
     "-nologo",
     "-target:winexe",
+    "-optimize+",
     "-codepage:65001",
     "-out:`"$helperExe`"",
     "-r:System.dll",
