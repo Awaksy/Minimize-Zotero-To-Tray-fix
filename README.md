@@ -96,8 +96,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 
 如果 [GitHub Releases](https://github.com/Awaksy/Minimize-Zotero-To-Tray-fix/releases) 页面已上传对应版本的 `minimize-zotero-to-tray-2.0.2.xpi`，也可以直接下载后在 Zotero 里「从文件安装」，无需本地构建。
 
-> 本分支是非官方社区修复版，沿用与原版相同的插件 ID（`minimize-zotero-to-tray@B3000Kcn.github.io`）仅用于从 1.1.5 直接无缝升级，无需先卸载。
-> `manifest.json` 里的 `update_url` 指向 `https://updates.invalid/...`，这样 Zotero 能正常注册侧载插件，但不会自动更新回旧版 1.1.5。
+> 本分支是非官方社区修复版，使用独立插件 ID（`minimize-zotero-to-tray-fix@awaksy.github.io`），避免与停更的原版 1.1.5 在插件商店产生冲突。
+> 若此前安装过原版 `Minimize Zotero To Tray`（1.1.5 或旧 ID 版本），请先在 Zotero 插件管理器中卸载旧版，再安装本版本（原有偏好设置会自动保留）。
+> `manifest.json` 里的 `update_url` 指向本仓库的 `update.json`，后续发布新版时 Zotero 可自动检查更新。
 
 ## 使用
 
@@ -155,7 +156,7 @@ C# 托盘助手 ZoteroTrayHelper.exe
 ```
 addon/
   bootstrap.js                 插件主逻辑（关闭拦截、助手管理、IPC、本地兜底）
-  manifest.json                2.0.2，update_url 指向 updates.invalid
+  manifest.json                2.0.2，独立插件 ID 与 update_url（指向仓库 update.json）
   prefs.js                     默认偏好
   preferences.xhtml            偏好页结构
   preferences.js               偏好页交互 / event.code 热键录制
@@ -170,6 +171,7 @@ helper/
   ZoteroTrayHelper.cs          C# 托盘助手源码（高 DPI、Win11 浅/深色自适应菜单）
 scripts/
   build.ps1                    编译助手与打包 XPI 脚本
+update.json                    Zotero 自动更新清单
 ```
 
 `addon/bin/ZoteroTrayHelper.exe` 和 `.xpi` 由构建脚本生成，不放进仓库。

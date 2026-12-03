@@ -1,8 +1,8 @@
 {
     "manifest_version": 2,
-    "name": "Minimize Zotero To Tray",
+    "name": "Minimize Zotero To Tray Fix",
     "version": "2.0.2",
-    "description": "Minimize Zotero to the system tray, with tray Quit/Restart, a safe global hotkey and a stable native helper.",
+    "description": "Minimize Zotero to the Windows system tray, with tray Quit/Restart, a safe global hotkey and a fast native helper.",
     "author": "Awaksy",
     "homepage_url": "https://github.com/Awaksy/Minimize-Zotero-To-Tray-fix",
     "icons": {
@@ -11,10 +11,10 @@
     },
     "applications": {
         "zotero": {
-            "id": "minimize-zotero-to-tray@B3000Kcn.github.io",
+            "id": "minimize-zotero-to-tray-fix@awaksy.github.io",
             "strict_min_version": "7.0",
             "strict_max_version": "*",
-            "update_url": "https://updates.invalid/minimize-zotero-to-tray/update.json"
+            "update_url": "https://raw.githubusercontent.com/Awaksy/Minimize-Zotero-To-Tray-fix/main/update.json"
         }
     }
 }
