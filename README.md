@@ -2,7 +2,7 @@
 
 把 Zotero 关到系统托盘，需要时用托盘图标或全局热键叫回来；**右键托盘可以直接重启或彻底退出 Zotero**。
 
-Minimize Zotero To Tray 的 2.0.2 修复分支，针对 Zotero 10 / Windows 11 重写了托盘助手，并修复了关闭到托盘、最大化恢复、多窗口纳管、热键反馈和重启退出相关的问题。
+本项目是基于原作者 [B3000Kcn/minimize-zotero-to-tray](https://github.com/B3000Kcn/minimize-zotero-to-tray)（MIT License）的**非官方社区重写与修复分支**，针对 Zotero 7–10 / Windows 10–11 重写了 C# 托盘助手，并系统修复了关闭到托盘、最大化恢复、多窗口纳管、热键反馈、重启退出、Win11 深色/高 DPI 适配与启动性能相关的问题。
 
 ## 界面
 
@@ -39,13 +39,27 @@ Minimize Zotero To Tray 的 2.0.2 修复分支，针对 Zotero 10 / Windows 11 �
 
 | 原版问题 | 2.0 的处理 |
 |---|---|
-| AutoHotkey 编译的 exe 每次启动都解压到 `%TEMP%`，Defender 反复报毒（#1/#2） | 改用 C# WinForms 助手，固定安装到 `%LOCALAPPDATA%\ZoteroTray\bin\ZoteroTrayHelper-<版本>.exe`，同版本只解压一次 |
-| 托盘菜单只有 Show/Hide，不能退出（#3/#4） | 增加“重启 Zotero”“退出 Zotero” |
+| AutoHotkey 编译的 exe 每次启动都解压到 `%TEMP%`，Defender 反复报毒（#1/#2） | 改用 C# WinForms 助手，固定安装到 `%LOCALAPPDATA%\ZoteroTray\bin\ZoteroTrayHelper-<版本>.exe`，同版本只解压一次；常规启动通过 `.meta` 印记跳过解压与二进制比对 |
+| 托盘菜单只有 Show/Hide，不能退出（#3/#4） | 增加“重启 Zotero”“退出 Zotero”，首尾分隔防误触 |
 | 固定端口 23120，和 Zotero Connector / 其他软件冲突（#5） | 改用 `127.0.0.1` 随机端口 + 每次启动随机 token，端口写在 `%LOCALAPPDATA%\ZoteroTray\ipc\<PID>.json` |
 | 托盘图标重复 / 幽灵图标（#7） | 按 Zotero PID 建互斥量；插件重载会重连现有助手；助手监听父进程，父进程退出就自杀 |
 | 每次重启生成新的 `tray_helper.exe`（#9） | 稳定路径，同版本复用；更新版本才换文件名 |
 | Zotero 8/10 上无法加载 / 找不到 helper | 重写了解压与 IPC；已在 Zotero 10.0.8 实测 |
 | 插件用 js-ctypes 操作窗口，Win11 上可能崩 | Zotero 进程里不再用 ctypes；Win32 操作全部在 C# 助手里 |
+
+### 2.0.2 重点修复与性能优化
+
+- **启动与常驻性能优化**：
+  - 插件 `startup()` 改为非阻塞后台启动助手，不再拖住 Zotero 启动链；IPC 连接采用渐进退避轮询，显著减少握手等待。
+  - 助手启动改用原生 `NtQueryInformationProcess` 读取父进程命令行（仅在不可用时回退 WMI），提前启动 IPC 并将日志/旧 IPC 清理移入后台线程，实测助手首日志到 IPC 就绪仅约 35–50 ms。
+  - 移除 40 ms UI 轮询定时器，改用 `PostMessage` 事件驱动，常驻后台零空转唤醒，热键与 IPC 派发降至毫秒级；编译启用 `-optimize+`。
+  - 托盘重启去掉退出前后的固定盲等，立即轮询 `parent.lock` 释放后拉起，单次重启提速约 2 秒。
+- **体验与界面打磨**：
+  - 仅在 Windows 开机自启（`-zotero-tray-autostart` 标记）时自动隐藏到托盘；手动打开或从托盘重启 Zotero 保持正常显示。
+  - 适配 Windows 11 浅色/深色主题与高 DPI（含托盘自绘菜单、关于弹窗和偏好页侧栏单色图标）。
+  - 偏好页支持基于物理键位（`event.code`）录制全局热键，热键切换采用双 ID 原子注册，冲突时无损保留原热键并即时反馈原因。
+- **稳定性与边界修复**：
+  - 修复最大化窗口恢复变小窗、隐藏状态下“按标识符添加条目”失效、多窗口漏管与论文标题关键词误杀、重启超时后状态残留误触发重启、`Shift+关闭` 超时锁死、1.x 升级清空热键后重启复活及窗口卸载瞬间被 `DISCOVER` 误回加等问题。
 
 ## 安装
 
@@ -82,7 +96,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 
 如果 [GitHub Releases](https://github.com/Awaksy/Minimize-Zotero-To-Tray-fix/releases) 页面已上传对应版本的 `minimize-zotero-to-tray-2.0.2.xpi`，也可以直接下载后在 Zotero 里「从文件安装」，无需本地构建。
 
-> 2.0 使用与旧版相同的插件 ID，会直接升级 1.1.5；不需要先卸载。
+> 本分支是非官方社区修复版，沿用与原版相同的插件 ID（`minimize-zotero-to-tray@B3000Kcn.github.io`）仅用于从 1.1.5 直接无缝升级，无需先卸载。
 > `manifest.json` 里的 `update_url` 指向 `https://updates.invalid/...`，这样 Zotero 能正常注册侧载插件，但不会自动更新回旧版 1.1.5。
 
 ## 使用
@@ -120,9 +134,9 @@ C# 托盘助手 ZoteroTrayHelper.exe
   └─ 重启时按启动时捕获的原始命令行重新拉起 Zotero
 ```
 
-助手在启动时用 WMI 读取 Zotero 的完整命令行（含 `-profile`、`-datadir` 等），重启和设置开机自启时均原样复用；因此自定义 profile / 数据目录也不会丢。
+助手在启动时优先通过原生 `NtQueryInformationProcess` 读取 Zotero 的完整命令行（仅在不可用时回退 WMI），保留 `-profile`、`-datadir` 等参数，重启和设置开机自启时原样复用，因此自定义 profile / 数据目录不会丢失。
 
-2.0.2 从安装包 manifest 读取版本，并在复用助手前比对文件内容。手动替换 XPI 后，即使插件管理器的版本标签暂时没有刷新，也会使用安装包中的实际助手。
+2.0.2 从安装包 manifest 读取实际版本，常规启动通过 `.meta` 印记跳过重复解压；手动同版本覆盖 XPI 后会自动回退到全量内容比对并刷新助手，即使插件管理器的版本标签暂时没有刷新，也会使用安装包中的实际助手。
 
 ## 日志与排查
 
@@ -162,4 +176,4 @@ scripts/
 
 ## License
 
-MIT License，见 [LICENSE](LICENSE)。本项目基于原项目的 MIT 代码重写，原始版权声明保留在 LICENSE 中。
+MIT License，见 [LICENSE](LICENSE)。本项目基于原作者 [B3000Kcn/minimize-zotero-to-tray](https://github.com/B3000Kcn/minimize-zotero-to-tray) 的 MIT 开源代码重写，原始版权声明与许可全文完整保留在 [LICENSE](LICENSE) 中。
